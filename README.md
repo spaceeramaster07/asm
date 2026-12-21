@@ -1,55 +1,65 @@
-# Stochastic Models of a Take-Profit / Stop-Loss Trade and a Kelly Betting Game
+# Stochastic Barrier Trading & Kelly Sizing (Nifty 50)
 
-Applied Stochastic Models (ASM) Project, 2026 — Sambhav Manohar (S20240020210), Venkat Rahul
-(S20240020220), Sham Gagan Siddharth (S20240030401).
+Out-of-sample evaluation of four stochastic return models — **Biased Random Walk**, **Geometric Brownian Motion (GBM)**, **Merton Jump-Diffusion (exact MLE)**, and **GJR-GARCH(1,1)-t** — on a `+20% / −10%` barrier trade (504-day timeout) and a 100-round Kelly betting tournament on the Nifty 50 (`2007–2025`, test `2017–2025`; S&P 500 supported via `--dataset spx`).
 
-A +20% / −10% barrier trade on the Nifty 50 (with the S&P 500 as validation) is modelled with a biased
-random walk, geometric Brownian motion and Merton jump-diffusion. The project derives and checks the
-theory, tests the models out of sample on real data, and uses them to size bets in a 100-trade Kelly
-betting game.
+> Originally an Applied Stochastic Models (ASM) course project (archived untouched on the [`course-submission`](../../tree/course-submission) branch). This `v2` refactor fixes key statistical flaws from the initial submission (5-year rolling drift noise, right-censoring bias, risk-free Sharpe omission, frozen jump sizes) and adds a from-scratch asymmetric **GJR-GARCH(1,1)-t** model and **Bayesian Predictive Kelly**.
 
-## Contents
+---
 
-| Path | What it is |
+## Key Findings (Nifty 50, Out-of-Sample `2017–2025`)
+
+1. **Decoupling drift from volatility matters (Merton 1980):** Estimating drift on a 5-year rolling window has `±8%/yr` SE, biasing mean win-rate forecasts (`61.2%` vs `57.5%` actual) and swinging Kelly bets from `0×` to `4.2×`. Switching to an expanding-window drift cuts `GBM Half Kelly` `P(MDD > 50%)` from **92% → 56%**, lifts growth by **`+0.32%/yr`**, and cuts Full Kelly's mis-estimation cost by more than half (`3.5% → 1.59%/yr`).
+2. **GJR-GARCH(1,1)-t solves volatility clustering and wins every Q2 & Q3 metric:**
+   - **Daily returns (Q2):** `+0.291/day` log-likelihood over GBM and `+0.112/day` over Merton MLE (both 95% CIs exclude 0); excess kurtosis drops from `11.54 → 0.03`, `|z| > 4` drops from `0.86% → 0.00%`, lag-1 `ACF(|z|)` drops from `0.35 → 0.03`, and it **passes** both Ljung–Box (`p = 0.11`) and ARCH-LM (`p = 0.052`).
+   - **Barrier forecasts (Q3):** Best 3-class log score (`-0.900`), best Brier score (`0.573` vs `0.609` GBM), closest duration (`213` vs `224` days), and closest stop-loss fills (`-10.94%` mean, `-15.20%` 1% tail).
+3. **GJR-GARCH Half Kelly is the #1 barrier betting strategy (Q5):** In the 2,000-career stationary block-bootstrap world of real Nifty returns, **`GJR-GARCH Half Kelly`** achieves **`+8.48%/yr`** (`+0.34%/yr` over GBM Half Kelly, `+0.65%/yr` over old 5y-rolling GBM Half Kelly, beating `Fixed 50%` at `+8.16%`) with **48% median MDD** and **45% `P(MDD > 50%)`**.
+4. **Intraday vs. close-only stops:** Real intraday execution (`High/Low/Open` gap-fill scanner) yields almost identical win rates (`57.7%` vs `57.5%`), faster exits (`215` vs `224` days), `27.3%` gap exits, and tighter stop fills (`-10.31%` vs `-12.02%` close-only).
+
+### Visual Highlights
+
+![Volatility clustering ACF, Nifty 50](results/plots/q2_clustering_nifty.png)
+
+![Rolling Kelly fraction, Nifty 50](results/plots/q4_fstar_series_nifty.png)
+
+![Bootstrap tournament leaderboard, Nifty 50](results/plots/q5_leaderboard_nifty.png)
+
+---
+
+## Repository Layout
+
+| Path | Description |
 |---|---|
-| `barrier/` | The Python package: models and calibration, closed forms and the Markov-chain solver, Monte Carlo simulator, real-data scanner, statistical tests, Kelly calculations, bootstrap and betting game |
-| `run_calibrate.py` … `run_tables.py` | The pipeline scripts, run in the order below |
-| `data/nifty_raw.csv`, `data/spx_raw.csv` | Frozen daily prices (Yahoo Finance). Committed so every result is reproducible |
-| `tests/` | Automated checks (formulas, solver, no look-ahead, bootstrap, cost and margin arithmetic) |
-| `results/` | Created by the scripts: `q1`–`q5` JSON results, `plots/`, `tables/` |
-| `requirements.txt` / `requirements-lock.txt` | Python packages (loose / exact versions used) |
+| `barrier/models.py` | Random Walk, GBM, Merton Jump-Diffusion (exact MLE + 3σ filter), and from-scratch `GJR-GARCH(1,1)-t` with decoupled expanding drift |
+| `barrier/theory.py` | Exact gambler's ruin, continuous & BGK-corrected GBM, exact daily-close Markov-chain grid solver (`1,200` cells), and stateful GARCH exit simulator |
+| `barrier/diagnostics.py` | Out-of-sample predictive log-likelihood, PIT residuals, Jarque–Bera, Ljung–Box, ARCH-LM, Berkowitz LR, block-bootstrap CIs |
+| `barrier/kelly.py` | Exact per-round log-growth Kelly solver (carry, borrow spread, costs), ruin cliff, and 7-point Gauss–Hermite **Bayesian Predictive Kelly** |
+| `barrier/tournament.py` | Vectorized 2,000-career × 100-round sequential tournament with daily mark-to-market drawdown, margin calls, and exact daily excess-return Sharpe |
+| `barrier/scanner.py` | Real-data barrier scanner (both daily-close and intraday `Open/High/Low` gap-fill modes) |
+| `run_calibrate.py` … `run_tables.py` | Pipeline scripts supporting `--dataset nifty`, `--dataset spx`, or `--dataset all` |
+| `tests/` | 26 automated `pytest` checks (closed forms, grid convergence, Merton MLE, causal GARCH filter, Aalen–Johansen censoring, Bayesian Kelly, Sharpe, margin calls) |
+| `results/` | Full narrative in [`results/REPORT.md`](results/REPORT.md), tables in [`results/TABLES.md`](results/TABLES.md), JSON outputs, and plots |
 
-## Reproduce everything
+---
 
-Requires Python 3.12. From the project folder:
+## Reproduce
+
+Requires Python 3.12+ (tested on Python 3.13):
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements-lock.txt      # on macOS/Linux: .venv/bin/python
-.venv/Scripts/python run_calibrate.py       # data checks + monthly rolling fits          (~10 s)
-.venv/Scripts/python run_q1_theory.py       # theory vs simulation                         (~1 min)
-.venv/Scripts/python run_q2_returns.py      # fit to daily returns                         (~15 s)
-.venv/Scripts/python run_q3_barriers.py     # barrier-trade forecasts; builds a cache      (~4 min first time)
-.venv/Scripts/python run_q4_kelly.py        # Kelly bet sizes; builds the Kelly tables     (~10 min first time)
-.venv/Scripts/python run_q5_tournament.py   # betting game, 8 markets in parallel          (~10-15 min)
-.venv/Scripts/python run_tables.py          # results/tables and results/TABLES.md
-.venv/Scripts/python -m pytest -q tests     # 19 checks                                     (~20 s)
+.venv/Scripts/python -m pip install -r requirements.txt   # macOS/Linux: .venv/bin/python
+
+# Run automated verification suite (26 tests, ~10 s)
+.venv/Scripts/python -m pytest -q tests
+
+# Reproduce Nifty 50 pipeline (pass --dataset all to include S&P 500)
+.venv/Scripts/python run_calibrate.py     --dataset nifty
+.venv/Scripts/python run_q1_theory.py     --dataset nifty
+.venv/Scripts/python run_q2_returns.py    --dataset nifty
+.venv/Scripts/python run_q3_barriers.py   --dataset nifty
+.venv/Scripts/python run_q4_kelly.py      --dataset nifty
+.venv/Scripts/python run_q5_tournament.py --dataset nifty
+.venv/Scripts/python run_tables.py        --dataset nifty
 ```
 
-Fixed random seeds make every number identical on each run. `results/cache/` (forecasts and Kelly
-tables, about 130 MB) is created automatically and can be deleted at any time.
-
-To redraw plots without recomputing: `run_q1_theory.py plots`, `run_q4_kelly.py plots`,
-`run_q5_tournament.py plots`.
-
-## Report and slides (optional)
-
-The submitted report (`Group10_..._Project_Report.pdf`) and the presentation
-(`results/Barrier_Trading_Presentation.pptx`) are included. To rebuild them from the results,
-install Node.js 18+ and run from the `report/` folder:
-
-```bash
-npm install
-npm run build      # Word report  -> results/Barrier_Trading_Stochastic_Report.docx
-npm run deck       # PowerPoint   -> results/Barrier_Trading_Presentation.pptx
-```
+Fixed deterministic seeds (`barrier/rng.py`) make every simulation reproducible. `results/cache/` (cached forecasts and Kelly lookup tables) is generated automatically and can be deleted at any time.

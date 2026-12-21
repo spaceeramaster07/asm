@@ -37,12 +37,15 @@ def standard_strategies() -> list[Strategy]:
     names = {0.5: "GBM Half Kelly", 1.0: "GBM Kelly"}
     s = [Strategy(names.get(m, f"GBM Kelly {m:.2f}x"), "gbm_kelly", m) for m in C.KELLY_SPECTRUM]
     s += [
+        Strategy("GBM Half Kelly (5y roll)", "gbm_kelly_roll", 0.5),
+        Strategy("Bayesian Kelly", "bayes_kelly", 1.0),
+        Strategy("GJR-GARCH Kelly", "garch_kelly", 1.0),
+        Strategy("GJR-GARCH Half Kelly", "garch_kelly", 0.5),
         Strategy("Merton Kelly", "merton_kelly", 1.0),
         Strategy("Merton Half Kelly", "merton_kelly", 0.5),
         Strategy("Empirical Kelly", "emp_kelly", 1.0),
         Strategy("Empirical Half Kelly", "emp_kelly", 0.5),
-        Strategy("Shrinkage Kelly", "shrink_kelly", 1.0),
-        Strategy("Vol-targeted Half Kelly", "vol_target", 0.5),
+        Strategy("Vol-scaled Half Kelly", "vol_target", 0.5),
         Strategy("Drawdown-controlled Half Kelly", "dd_control", 0.5),
         Strategy("Flat 50", "flat"),
         Strategy("Fixed 50%", "fixed", C.FIXED_FRACTION),
@@ -53,30 +56,89 @@ def standard_strategies() -> list[Strategy]:
 
 
 # ------------------------------------------------------------------ trader's estimates
-def window_estimates(r: np.ndarray, e: np.ndarray, window: int = C.ROLLING_DAYS) -> dict:
-    """Rolling estimates for each row at its entry day e (uses r[e-window+1 .. e] only)."""
+def precompute_garch_vol(r: np.ndarray, burn: int = C.ROLLING_DAYS) -> np.ndarray:
+    """Strictly causal variance-targeted GJR-GARCH(1,1) annualised volatility path.
+    Uses each row's initial burn-in variance for omega targeting (no look-ahead)."""
+    alpha, gamma, beta = 0.03, 0.12, 0.87
+    pers = alpha + 0.5 * gamma + beta
+    B, L = r.shape
+    v0 = r[:, :burn].var(axis=1, ddof=1)
+    omega = np.maximum((1.0 - pers) * v0, 1e-9)
+    h = np.empty((B, L))
+    h[:, 0] = v0
+    # Causal recursion: h[:, t] uses only returns up to t-1, so at entry close e, h_next(e) uses r[:, e]
+    h_cur = v0.copy()
+    for t in range(L):
+        e_t = r[:, t]
+        h_cur = omega + (alpha + gamma * (e_t < 0.0)) * (e_t * e_t) + beta * h_cur
+        h[:, t] = h_cur
+    return np.sqrt(h / C.DT)
+
+
+def window_estimates(r: np.ndarray, e: np.ndarray, window: int = C.ROLLING_DAYS,
+                     cum_r: np.ndarray | None = None, cum_r2: np.ndarray | None = None,
+                     garch_sig: np.ndarray | None = None) -> dict:
+    """Strictly causal estimates for each row at its entry day e (uses returns <= e only).
+
+    Provides both trailing-window vol/jumps AND expanding-window drift (r[0..e]) so drift and
+    volatility horizons are decoupled."""
     rows = np.arange(len(e))[:, None]
     x = r[rows, e[:, None] + np.arange(-window + 1, 1)[None, :]]
     m = x.mean(1)
     v = x.var(1, ddof=1)
-    nu = m / C.DT
+    nu_roll = m / C.DT
     sigma = np.sqrt(v / C.DT)
-    mu = nu + 0.5 * sigma ** 2
-    se = sigma / np.sqrt(window * C.DT)
+    mu_roll = nu_roll + 0.5 * sigma ** 2
+    se_roll = sigma / np.sqrt(window * C.DT)
+
+    # Expanding-window arithmetic drift using all past returns r[0 .. e]
+    if cum_r is not None and cum_r2 is not None:
+        r_idx = np.arange(len(e))
+        n_exp = (e + 1).astype(float)
+        m_exp = cum_r[r_idx, e] / n_exp
+        v_exp = np.maximum((cum_r2[r_idx, e] - n_exp * m_exp ** 2) / np.maximum(n_exp - 1.0, 1.0), 1e-12)
+        mu_exp = m_exp / C.DT + 0.5 * v_exp / C.DT
+        se_exp = np.sqrt(v_exp / C.DT) / np.sqrt(n_exp * C.DT)
+    else:
+        mu_exp = np.empty(len(e))
+        se_exp = np.empty(len(e))
+        for i in range(len(e)):
+            xi = r[i, : int(e[i]) + 1]
+            mi = xi.mean()
+            vi = xi.var(ddof=1)
+            mu_exp[i] = mi / C.DT + 0.5 * vi / C.DT
+            se_exp[i] = np.sqrt(vi / C.DT) / np.sqrt(len(xi) * C.DT)
+
     short = x[:, -C.VOL_TARGET_DAYS:]
     sigma_short = np.sqrt(short.var(1, ddof=1) / C.DT)
-    # Merton jump filter (iterated k-sigma), vectorised across rows
+
+    # Merton rolling jump intensity AND rolling jump scale (no frozen training-set jump sizes)
     mask = np.ones_like(x, bool)
     for _ in range(100):
         cnt = mask.sum(1)
         mm = (x * mask).sum(1) / cnt
-        ss = np.sqrt((((x - mm[:, None]) ** 2) * mask).sum(1) / (cnt - 1))
+        ss = np.sqrt((((x - mm[:, None]) ** 2) * mask).sum(1) / np.maximum(cnt - 1, 1))
         new = np.abs(x - mm[:, None]) <= C.JUMP_K * ss[:, None]
         if np.array_equal(new, mask):
             break
         mask = new
-    lam = (~mask).sum(1) / (window * C.DT)
-    return {"mu": mu, "sigma": sigma, "se": se, "sigma_short": sigma_short, "lam": lam}
+    jumps = ~mask
+    n_j = jumps.sum(1)
+    lam = n_j / (window * C.DT)
+    # Estimate rolling sigma_J from flagged jump days (falls back to 0.025 when < 2 jumps)
+    j_sum = ((x - mm[:, None]) * jumps).sum(1)
+    j_mean = np.where(n_j > 0, j_sum / np.maximum(n_j, 1), 0.0)
+    j_ss = (((x - mm[:, None] - j_mean[:, None]) ** 2) * jumps).sum(1)
+    j_var = np.where(n_j > 1, j_ss / np.maximum(n_j - 1, 1) - ss ** 2, 0.025 ** 2)
+    sigma_J = np.sqrt(np.clip(j_var, 0.01 ** 2, 0.08 ** 2))
+
+    sigma_garch = garch_sig[np.arange(len(e)), e] if garch_sig is not None else sigma_short
+    return {
+        "mu": mu_exp, "sigma": sigma, "se": se_exp,
+        "mu_roll": mu_roll, "se_roll": se_roll,
+        "sigma_short": sigma_short, "sigma_garch": sigma_garch,
+        "lam": lam, "sigma_J": sigma_J,
+    }
 
 
 def first_exits(logp: np.ndarray, starts: np.ndarray, cap: int = C.CAP_DAYS, chunk: int = 64,
@@ -178,6 +240,12 @@ def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: 
     e_first = e.copy()
     active = np.ones(B, bool)
 
+    # Precompute causal cumulative sums for O(1) expanding drift and causal GJR-GARCH vol
+    cum_r = np.cumsum(r, axis=1)
+    cum_r2 = np.cumsum(r ** 2, axis=1)
+    garch_sig = precompute_garch_vol(r, burn=burn) if any(
+        s.kind == "garch_kelly" for s in strategies) else None
+
     # empirical Kelly inputs: outcomes of every emp_stride-th start day (filtered per round by date)
     starts = np.arange(max(0, int(e.min()) - burn), L - cap - 1, emp_stride)
     ex_idx, ex_R, _ = first_exits(logp, starts, cap)
@@ -242,9 +310,16 @@ def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: 
         P = np.exp(X)
         valid = t_ax[None, :] <= tau[:, None]
 
-        est = window_estimates(r[rows], ee)
+        est = window_estimates(r[rows], ee, cum_r=cum_r[rows], cum_r2=cum_r2[rows],
+                               garch_sig=garch_sig[rows] if garch_sig is not None else None)
         f_g = table.f_gbm(est["mu"], est["sigma"])
         f_gbm_raw[rows, k] = f_g
+        f_g_roll = table.f_gbm(est["mu_roll"], est["sigma"]) if any(
+            s.kind == "gbm_kelly_roll" for s in strategies) else None
+        f_bayes = table.f_bayesian(est["mu"], est["sigma"], est["se"]) if any(
+            s.kind == "bayes_kelly" for s in strategies) else None
+        f_garch = table.f_garch(est["mu"], est["sigma"], est["sigma_garch"]) if any(
+            s.kind == "garch_kelly" for s in strategies) else None
         need_emp = any(s.kind == "emp_kelly" for s in strategies)
         if need_emp:
             # Uncensored past start days in [e - burn, e - cap]: every start day has had a full
@@ -256,24 +331,28 @@ def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: 
             s_win = starts[cols]
             sel = (s_win >= (ee - burn)[:, None]) & (s_win <= (ee - cap)[:, None]) & (ex_idx[rr, cols] <= ee[:, None])
             f_emp = empirical_kelly(ex_R[rr, cols], ex_T[rr, cols], sel, rf)
-        f_m = table.f_merton(est["mu"], est["sigma"], est["lam"]) if any(
+        f_m = table.f_merton(est["mu"], est["sigma"], est["lam"], est["sigma_J"]) if any(
             s.kind == "merton_kelly" for s in strategies) else None
-        mu_shr = rf + (est["mu"] - rf) * np.maximum(0.0, 1 - est["se"] ** 2 /
-                                                     np.maximum((est["mu"] - rf) ** 2, 1e-12))
-        f_shr = table.f_gbm(mu_shr, est["sigma"])
+        f_vt = table.f_gbm(est["mu"], est["sigma_short"]) if any(
+            s.kind == "vol_target" for s in strategies) else None
 
         for i, st in enumerate(strategies):
             Wi = W[i, rows]
             if st.kind == "gbm_kelly":
                 f = st.mult * f_g
+            elif st.kind == "gbm_kelly_roll":
+                f = st.mult * f_g_roll
+            elif st.kind == "bayes_kelly":
+                f = st.mult * f_bayes
+            elif st.kind == "garch_kelly":
+                f = st.mult * f_garch
             elif st.kind == "merton_kelly":
                 f = st.mult * f_m
             elif st.kind == "emp_kelly":
                 f = st.mult * f_emp
-            elif st.kind == "shrink_kelly":
-                f = st.mult * f_shr
             elif st.kind == "vol_target":
-                f = st.mult * f_g * est["sigma"] / np.maximum(est["sigma_short"], 1e-6)
+                # Proper Kelly 1/sigma^2 scaling by querying Kelly directly at short-term vol
+                f = st.mult * f_vt
             elif st.kind == "dd_control":
                 dd_now = 1 - Wi / np.maximum(peak[i, rows], 1e-12)
                 f = st.mult * f_g * np.where(dd_now > C.DD_TRIGGER, 0.5, 1.0)

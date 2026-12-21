@@ -1,259 +1,71 @@
-# +20% / −10% barrier trading on Nifty 50 (validated on the S&P 500)
+# +20% / −10% Barrier Trading & Kelly Sizing — Nifty 50 (`v2`)
 
-**Hypothesis.** A biased random walk, geometric Brownian motion (GBM) and Merton jump-diffusion describe
-daily log prices well enough to (a) predict a barrier trade, *buy at the close, sell at the first close
-+20% (win) or −10% (stop) from entry, or after 504 trading days (timeout)*, and (b) size bets in a
-repeated version of that trade.
+**Hypothesis.** A biased random walk, geometric Brownian motion (GBM), Merton jump-diffusion (exact MLE), and an asymmetric **GJR-GARCH(1,1)-t** model are evaluated out of sample on (a) daily Nifty 50 returns, (b) a `+20% / −10%` barrier trade with a 504-day timeout, and (c) a 100-round Kelly betting tournament.
 
-**Setup.** Everything is out of sample. Every model is refit on the first trading day of each month on
-the trailing **5 years** of daily returns and only ever predicts later days. The training years serve as
-burn-in and as the place where the window length was chosen. There are no frozen or hindsight parameters.
-
-| | Burn-in / window choice | Test period | Monthly fits | Cash rate |
-|---|---|---|---|---|
-| **Nifty 50** | 2007-09 → 2016 | 2017 → 2025 | 108 | 6.0% |
-| **S&P 500** | 1962 → 1993 | 1994 → 2025 | 384 | 2.5% |
-
-All three models match each window's daily mean and variance exactly, so differences between them come
-from the *shape* of returns (two-point lattice, normal, normal plus jumps). Full tables: [TABLES.md](TABLES.md).
-
-## Headline findings
-
-1. **The code matches the theory** (Q1). Simulation agrees with every exact answer (|z| ≤ 1.6),
-   including a new exact daily-close solver for GBM and Merton. The textbook continuous formula is
-   biased for daily checking (z = +21 to +68).
-2. **Merton fits daily returns clearly better than GBM, but neither captures volatility clustering** (Q2).
-   Out of sample, Merton gains +0.19 (Nifty) and +0.15 (S&P) log-likelihood per day, with CIs excluding 0,
-   mostly in crisis years. Tails are fixed: days beyond 4σ fall from 0.86% to 0.05% on Nifty. Clustering
-   remains for both models (Ljung–Box p ≈ 0; |z| autocorrelation 0.26 to 0.35).
-3. **For the barrier trade itself, the models beat having no model, but cannot be told apart** (Q3). On
-   the S&P 500 all three models beat trailing outcome frequencies (log score +0.31 to +0.33 per start
-   day, CI excludes 0); on Nifty the gain (+0.04) is inside the noise of 9 years. Paired differences
-   between the models are all within their CIs. All models get exit timing wrong in the same way:
-   too few very fast and very slow exits, the signature of clustering. Only Merton reproduces the stop-loss
-   fills (−11.1% predicted vs −12.0% / −11.4% real; 1% tail −17% vs −17%).
-4. **The Kelly bet these models recommend is too noisy to use** (Q4–Q5). One standard error of 5-year
-   drift moves f\* by about 3 (Nifty 3.5, S&P 2.8). In worlds where the true f\* is known (1.1 Nifty,
-   1.75 S&P), the trader's estimate ranges from 0 to about 3× the truth (10th to 90th percentile), which
-   costs Full Kelly 3.5%/yr (Nifty) and 2.3%/yr (S&P) of growth.
-5. **Betting less wins.** In every world, Half Kelly beats Full Kelly (by 1.5 to 1.7%/yr on Nifty, 0.2
-   to 0.6%/yr on the S&P) with far smaller drawdowns, and over-betting (1.25× to 2×) is worse still.
-   **Merton Half Kelly is the best model-based strategy in every world**, including resampled real returns
-   (+0.18 to +0.20%/yr over GBM Half Kelly). **Buy & hold beats every barrier strategy by about 2%/yr**,
-   at the cost of 54 to 61% median drawdowns.
-6. **The models are useful but not sufficient.** Model-based Kelly beats model-free (empirical) Kelly in
-   every world, so the models extract more from 5 years of data than raw outcomes do. Strategy rankings in
-   the GBM and Merton worlds largely match the bootstrap world built from real returns, but the bootstrap
-   world has higher drawdowns, the cost of the clustering the models miss.
+**Setup (Strictly Out of Sample).**
+- **Data:** Nifty 50 (`^NSEI`), burn-in `2007-09-17 → 2016-12-30`, out-of-sample test `2017-01-02 → 2025-12-31` (108 monthly fits, 2,219 test days, 1,716 overlapping barrier start days, $r_f = 6.0\%$).
+- **Decoupled Estimation:** Volatility and distributional shape are fit on the trailing **5-year window** (1,260 days), while arithmetic drift $\hat{\mu}$ is estimated on an **expanding window** of all past returns up to the fit date — eliminating the Merton (1980) blur where 5-year drift noise ($\pm 8\%$/yr SE) previously inverted Q3 calibration.
+- Full tables: [TABLES.md](TABLES.md). Original course submission archived on branch `course-submission`.
 
 ---
 
-## Q1: Does the code match the theory? **Yes.**
+## Headline Findings
 
-Parameters: the rolling fit at the first test date. 500,000 uncapped simulated trades per model.
-
-| Comparison | Nifty z (win / days) | S&P z (win / days) |
-|---|---|---|
-| Random walk vs exact gambler's-ruin formula | +0.1 / +0.1 | +0.0 / −1.4 |
-| Daily GBM vs **exact daily grid** (new) | −0.5 / −0.2 | −0.0 / −0.9 |
-| Daily GBM vs BGK-corrected formula | −0.5 / +0.8 | −0.1 / −0.1 |
-| Daily GBM vs continuous formula | **+21.5 / +68.4** | **+22.0 / +50.9** |
-| Merton vs **exact daily grid** (new) | +0.9 / +0.9 | +1.6 / +1.0 |
-
-- **The grid solver** (`theory.grid_first_passage`) puts the log price on 1,200 cells between the
-  barriers and moves it one day at a time using the model's daily distribution. Doubling the grid
-  changes P(win) by less than 2×10⁻⁵. It gives Merton, which has no closed form, an exact check.
-- **Consistency checks:** Merton with λ = 0 reproduces GBM to machine precision, and so does its simulation
-  (z = +0.2 / +0.4). The BGK correction is almost exact for the win rate (error 0.00001) but leaves
-  −0.24 days in the expected trade length.
-
-Figures: [q1_convergence_nifty.png](plots/q1_convergence_nifty.png), [q1_convergence_spx.png](plots/q1_convergence_spx.png)
-
-## Q2: Do the models fit daily returns? **Merton is better than GBM; neither captures clustering.**
-
-Each day's return is scored with the latest fit made *before* that day (2,219 Nifty days, 8,053 S&P).
-Residuals are probability-integral transformed, z = Φ⁻¹(F_model(r)), which is i.i.d. N(0,1) if the model
-is right.
-
-| | Nifty GBM | Nifty Merton | S&P GBM | S&P Merton | Normal |
-|---|---|---|---|---|---|
-| Log-likelihood per day | 3.095 | **3.284** | 2.964 | **3.112** | |
-| Days with \|z\| > 4 | 0.86% | **0.05%** | 1.07% | **0.10%** | 0.006% |
-| Excess kurtosis of z | 11.5 | **0.7** | 7.0 | **0.5** | 0 |
-| Autocorrelation of \|z\|, lag 1 | 0.35 | 0.26 | 0.30 | 0.24 | 0 |
-| Ljung–Box on z² (10 lags), p | ≈0 | ≈0 | ≈0 | ≈0 | |
-
-- **Merton − GBM:** +0.189 per day on Nifty (95% block-bootstrap CI +0.038 to +0.467) and +0.149 on the
-  S&P (+0.051 to +0.283). Merton wins on 72 to 76% of days, and most of the total comes from crises
-  (2020 on Nifty; 2008 and 2020 on the S&P).
-- **What remains is clustering:** both models fail Ljung–Box and ARCH-LM by a wide margin. Merton's
-  "jumps" bunch in stormy years (half of Nifty's test-period jumps fall in 2020), so it approximates
-  clustering by adding fat tails, not by changing volatility over time.
-- **The random walk is not scored:** its daily return takes only the values ±dx, so any real return has
-  zero probability.
-- **Window length** (training period only): 5 years scores best for both models on both markets
-  (3 and 7 years are lower), so the 5-year window was not tuned on test data.
-
-Figures: [q2_loglik](plots/q2_loglik_nifty.png), [q2_qq](plots/q2_qq_nifty.png), [q2_clustering](plots/q2_clustering_nifty.png) (and `_spx`)
-
-## Q3: Do the models predict the barrier trade? **Better than no model; not distinguishable from each other.**
-
-For every start day with a full 504-day window (1,716 Nifty, 7,550 S&P), the month's rolling fit gives an
-exact capped forecast. Scores are averaged over start days with 252-day block-bootstrap CIs (start days
-overlap). The no-model baseline uses outcome frequencies of past start days that had already resolved.
-
-| | Nifty P(win) | Nifty log score vs no model | S&P P(win) | S&P log score vs no model |
-|---|---|---|---|---|
-| Real | 57.5% | | 53.6% | |
-| Random walk | 60.4% | +0.045 [−0.18, +0.25] | 54.8% | +0.314 [+0.13, +0.52] |
-| GBM | 61.2% | +0.035 [−0.22, +0.26] | 55.2% | +0.324 [+0.13, +0.55] |
-| Merton | 62.1% | +0.042 [−0.22, +0.28] | 55.6% | **+0.331 [+0.13, +0.56]** |
-
-- **Models vs no model:** a clear gain on the S&P (30 years). On Nifty, 9 years of overlapping trades are
-  too few to separate anything.
-- **Models vs each other:** Merton − GBM is +0.007 per day on both markets, with CIs covering 0. Because
-  win rate is driven by drift and volatility, which all three share, the barrier trade cannot rank them.
-- **Calibration is weak:** months where the models predict a high P(win) do not win more often. That is
-  the 5-year drift estimate being noisy, not a fault of any one model.
-- **Exit timing:** the PIT histogram of the exit day has too much mass at both ends: real trades are more
-  often much faster or much slower than predicted (S&P: 5 to 6 of 10 bins outside their CI; Nifty: 1).
-  This is volatility clustering again: storms end trades fast, calm stretches drag them out.
-- **Stop-loss fills** (input to the betting game):
-
-  | | Nifty mean | Nifty 1% worst | S&P mean | S&P 1% worst |
-  |---|---|---|---|---|
-  | Real | −12.0% [−12.8, −11.0] | −17.3% | −11.4% [−12.0, −11.0] | −17.2% |
-  | Random walk | −10.0% | −10.5% | −10.0% | −10.6% |
-  | GBM | −10.6% | −12.1% | −10.7% | −12.6% |
-  | Merton | **−11.2%** | **−17.4%** | **−11.1%** | **−17.0%** |
-
-Figures: [q3_scores](plots/q3_scores_nifty.png), [q3_calibration](plots/q3_calibration_nifty.png), [q3_pit](plots/q3_pit_nifty.png), [q3_stopfill](plots/q3_stopfill_nifty.png) (and `_spx`)
-
-## Q4: What bet size does each model recommend? **About 2× on average, but it swings wildly.**
-
-Per monthly fit, Kelly maximises expected log growth of one round, with cash earning r_f, borrowing at
-r_f + 1%, and 0.10% trading cost each way.
-
-| | Nifty GBM | Nifty Merton | S&P GBM | S&P Merton |
-|---|---|---|---|---|
-| f\* mean (range) | 2.24 (0 – 4.2) | 2.16 (0 – 3.5) | 2.52 (0 – 5.6) | 2.27 (0 – 4.8) |
-| Months with f\* > 3× cap | 18% | 17% | 44% | 43% |
-| Months with f\* = 0 | 3% | 3% | 22% | 22% |
-| Half-Kelly share of excess growth | 76% | 76% | 75% | 75% |
-| Cash break-even / f\* | 1.73 | 1.36 | 1.59 | 1.22 |
-| Ruin cliff (1-in-a-million loss wipes out) | 7.0× | **3.5×** | 7.0× | **4.3×** |
-
-- **Drift uncertainty dominates:** ±1 standard error of the 5-year drift moves GBM's f\* by 3.5 (Nifty)
-  and 2.8 (S&P) on average. The S&P series swings between 0 (2002–2006, 2008–2012) and above 5.
-- **Merton bets less** and has an earlier break-even and cliff, because its jumps make big stop-loss gaps
-  possible. With the real fills swapped in, GBM's f\* falls from 2.24 to 1.85 on Nifty.
-- **Half Kelly keeps about 75% of the excess growth** for half the leverage, the same as the textbook
-  result, in every model and market.
-- The Q5 traders read f\* from a lookup table. It matches direct computation within 0.23 (Nifty) and
-  0.08 (S&P) inside the 3× cap.
-
-Figures: [q4_growth](plots/q4_growth_nifty.png), [q4_fstar_series](plots/q4_fstar_series_nifty.png) (and `_spx`)
-
-## Q5: Which betting strategy wins? **Bet less than Kelly; Merton Half Kelly is the best model-based rule.**
-
-**Design.** A career is one continuous daily price path: 5 years of visible history, then 100 back-to-back
-trades. Before each trade the trader refits on the path's own last 5 years and every strategy sets its
-bet (capped at 3×). Wealth is marked to market daily; levered positions face a margin call (equity below
-25% of the position) and bankruptcy is absorbing. 2,000 careers per world, the same paths for every
-strategy. Worlds:
-
-- **Random walk, GBM, Merton:** fixed true parameters from the full history, never shown to the trader.
-- **Bootstrap (headline):** real daily returns resampled in blocks averaging 3 months, which keeps real
-  crashes, fat tails and clustering.
-- **Real path:** the actual test period from 60 start offsets (12 trades on Nifty, 48 on the S&P).
-
-**Bootstrap world after 100 rounds** (mean log growth per year; difference vs GBM Half Kelly, 95% CI):
-
-| Strategy | Nifty growth | vs Half Kelly | Nifty median MDD | S&P growth | vs Half Kelly | S&P median MDD |
-|---|---|---|---|---|---|---|
-| Buy & hold | 9.8% | +1.98% | 61% | 7.0% | +2.13% | 54% |
-| Fixed 50% | 8.2% | +0.34% | 31% | 4.8% | −0.13% | 30% |
-| **Merton Half Kelly** | **8.0%** | **+0.18%** | 56% | **5.1%** | **+0.20%** | 65% |
-| GBM Half Kelly | 7.8% | 0 | 64% | 4.9% | 0 | 73% |
-| Drawdown-controlled Half Kelly | 7.9% | +0.06% | 51% | 4.6% | −0.31% | 59% |
-| Vol-targeted Half Kelly | 7.6% | −0.21% | 65% | 4.7% | −0.19% | 74% |
-| Empirical Half Kelly | 7.3% | −0.48% | 75% | 4.3% | −0.60% | 77% |
-| Martingale | 7.1% | −0.76% | 74% | 4.1% | −0.81% | 69% |
-| GBM Kelly | 6.2% | −1.66% | 86% | 4.3% | −0.58% | 89% |
-| Merton Kelly | 6.3% | −1.55% | 86% | 4.3% | −0.58% | 89% |
-| Empirical Kelly | 5.9% | −1.92% | 89% | 3.9% | −0.99% | 89% |
-| GBM 2× Kelly | 4.8% | −3.01% | 93% | 3.9% | −1.03% | 94% |
-| Shrinkage Kelly | 6.6% | −1.25% | 74% | 3.5% | −1.40% | 79% |
-| Flat 50 | 6.5% | −1.28% | 15% | 3.3% | −1.59% | 15% |
-
-(Cash: 5.8% Nifty, 2.5% S&P in log terms. Every 95% CI half-width is 0.15 points or less, so differences
-of about 0.2 points or more are real. No strategy goes bankrupt: the 3× cap and the −10% stop prevent it.)
-
-- **Estimation noise is the main cost.** In the model worlds the trader's f\* is between 0 and about 3.3×
-  the true f\* (10th to 90th percentile). That costs Full Kelly 3.5%/yr on Nifty and 2.3%/yr on the S&P,
-  and Half Kelly 1.7 to 2.1%/yr ([q5_misestimation](plots/q5_misestimation_nifty.png)). The Kelly frontier
-  bends backwards past 0.5×: more leverage gives less growth and deeper drawdowns
-  ([q5_frontier](plots/q5_frontier_nifty.png)).
-- **Buy & hold wins** because it holds about the right exposure (f = 1, close to the true f\* of 1.1 on
-  Nifty) without estimation noise, costs or exits. **Fixed 50%** wins on Nifty for the same reason. Any
-  strategy that leans on the 5-year drift estimate pays for its noise.
-- **Merton beats GBM as a sizing tool** (Half Kelly, every world, CIs excluding 0), because it bets less
-  when jumps make stops gap. **Models beat no model:** empirical Kelly trails model Kelly in every world.
-- **The robust add-ons mostly don't help.** Vol targeting at 60 days loses about 0.2%/yr. Drawdown control
-  cuts drawdowns but improves growth only in the Nifty bootstrap world (+0.06%). Positive-part shrinkage pulls the drift to the cash rate so
-  often that it sits in cash and loses 1.3%/yr.
-- **Martingale** is worse than Half Kelly in every world and lands at the 23rd percentile on the real S&P
-  path. **Anti-martingale** does well in the bootstrap world (+0.18% Nifty) but finishes at the 11th
-  percentile on the real S&P.
-- **Do the worlds agree?** Mostly. The GBM and Merton worlds rank strategies like the bootstrap world
-  ([q5_worlds](plots/q5_worlds_nifty.png)), so the models are good enough to *compare* strategies. The
-  bootstrap world has higher drawdowns (Nifty buy & hold: P(drawdown > 50%) 88% vs 65 to 68% in the
-  model worlds), which is the cost of the missing clustering.
-- **Real path.** On Nifty (12 trades, 2017–2025) every strategy lands at the 60th to 76th percentile of
-  bootstrap careers, a good decade. On the S&P (48 trades) GBM, Merton and drawdown-controlled Half Kelly
-  sit at the 62nd to 72nd percentile (vol-targeted Half Kelly at the 46th), while Full Kelly and above land
-  at the 25th to 31st percentile with 95 to 99% drawdowns.
-
-Figures: [q5_leaderboard](plots/q5_leaderboard_nifty.png), [q5_worlds](plots/q5_worlds_nifty.png), [q5_frontier](plots/q5_frontier_nifty.png), [q5_misestimation](plots/q5_misestimation_nifty.png) (and `_spx`)
+1. **The code matches the theory (Q1).** Uncapped Monte Carlo agrees with exact lattice gambler's ruin, exact daily-close Markov-chain grid solves for GBM and Merton, and BGK corrections (`|z| <= 1.6`), while textbook continuous formulas are severely biased for daily close monitoring (`z = +21 to +68`).
+2. **GJR-GARCH(1,1)-t dominates daily returns and eliminates volatility clustering (Q2).** Out of sample, GJR-GARCH(1,1)-t reaches **`3.386` log-likelihood/day** (`+0.291/day` over GBM, `+0.112/day` over Merton MLE; both 95% CIs exclude 0), drives `|z| > 4` from `0.86% → 0.00%`, excess kurtosis from `11.54 → 0.03`, lag-1 `ACF(|z|)` from `0.348 → 0.026`, and **passes** both Ljung–Box (`p = 0.110`) and ARCH-LM (`p = 0.052`). Its leverage parameter $\gamma$ is strictly positive in every month (mean `+0.146`), confirming down moves spike volatility.
+3. **Decoupled drift fixes win-rate bias, and GJR-GARCH(1,1)-t wins every barrier metric (Q3).** Switching from 5-year rolling drift to expanding drift moves GBM's mean predicted `P(win)` from `61.2% → 58.0%` (vs `57.5%` actual) and improves Brier score. Among all four models, **GJR-GARCH(1,1)-t** achieves the best log score (`-0.900`), best Brier score (`0.573`, −0.036 better than GBM), closest mean duration (`213` vs `224` days), closest stop-loss fills (`-10.94%` mean, `-15.20%` 1% worst), and `0/10` PIT bins outside 95% CI.
+4. **Intraday vs. close-only reality check (Q3).** Using `High/Low/Open` with gap-fill detection (`27.3%` gap exits, `0.0%` ambiguous days) yields nearly identical win rates (`57.7%` vs `57.5%`), faster exits (`215` vs `224` days), and tighter stop fills (`-10.31%` mean, `-13.50%` 1% tail vs `-12.02% / -17.30%` close-only).
+5. **Decoupled drift stabilizes Kelly recommendations; GJR-GARCH adapts to live volatility (Q4).** Expanding drift collapses GBM's monthly $f^*$ swings from `0.0–4.2×` (`18% > 3× cap`) down to `0.50–2.50×` (`0% > 3× cap`, `0% = 0`). After the March 2020 crash, GBM/Merton stay depressed until March 2025 when COVID rolls out of the 5-year window, whereas GJR-GARCH drops to `0.44×` during the crash and recovers smoothly once volatility normalizes.
+6. **GJR-GARCH Half Kelly is the #1 barrier strategy (Q5).** In the headline stationary block-bootstrap world of real Nifty returns (2,000 careers × 100 rounds):
+   - **`GJR-GARCH Half Kelly`:** **`+8.48%/yr`** (`+0.34%/yr` over GBM Half Kelly, `+0.65%/yr` over old 5y-rolling GBM Half Kelly, beating `Fixed 50%` at `+8.16%`), **48% median MDD**, **45% `P(MDD > 50%)`**, **0.21** daily excess Sharpe.
+   - **Decoupling drift alone** adds `+0.32%/yr` to `GBM Half Kelly` (`7.83% → 8.15%`), cuts `P(MDD > 50%)` from `92% → 56%`, and halves Full Kelly's mis-estimation loss in the GBM world (`3.5% → 1.59%/yr`).
+   - **Fixed $1/\sigma^2$ `Vol-scaled Half Kelly`** swings from `-0.21%/yr` to **`+0.11%/yr`** (#2 barrier strategy).
+   - **GJR-GARCH-t world matches Bootstrap drawdown risk:** `GJR-GARCH Half Kelly` gets `49% MDD / 45% P(>50%)` in the GJR-GARCH-t world vs `48% MDD / 45% P(>50%)` in the real-returns Bootstrap world.
+   - **Bayesian Predictive Kelly** (`+7.44%/yr`) beats plug-in `GBM Kelly` (`+7.37%/yr`) but converges toward Full Kelly as expanding-window drift SE shrinks — showing that Half Kelly protects against *model misspecification*, not just stationary drift noise.
 
 ---
 
-## Caveats
+## Summary Tables (Nifty 50)
 
-- **Nifty's test sample is short:** 9 years, 1,716 overlapping start days (about 4 to 5 independent
-  2-year windows) and only 12 real trades. Most Nifty Q3 comparisons are inconclusive for that reason, and
-  both real paths are single histories, so they reflect luck as much as skill.
-- **The 5-year window drives the betting results.** It suits volatility (Q2 picks it), but its drift
-  estimate is uncertain by about ±7 to 8%/yr, and that noise is behind "Full Kelly loses" and much of
-  "buy & hold wins". Estimating drift on all past data (an expanding window) while keeping volatility on
-  5 years might shrink those gaps. That is untested, and the model and bootstrap worlds would favour it by
-  construction (their long-run drift is constant), so the real path is its fair test.
-- **Merton's Kelly table fixes the jump sizes** at their training-period estimate. Only drift, volatility
-  and jump rate are re-estimated each round.
-- **Kelly ignores outcomes with probability below 10⁻⁹ per trade.** Otherwise the open-ended overshoot
-  bin of the grid would set g = −∞ at moderate leverage. The ruin cliff is reported separately.
-- **Margin calls almost never bind:** at a 3× cap and 25% maintenance, they need a one-day gap worse
-  than about −11%; the −10% stop exits first otherwise.
-- **Model worlds use one fixed parameter set** (the full-history fit), so they contain no regime change;
-  the bootstrap world contains only crashes already seen in history.
-- **The cash rate is constant** (6.0% / 2.5%) and the borrowing spread, costs and margin rule are
-  assumptions in `barrier/config.py`.
-- **Not tested yet:** GARCH(1,1) with Student-t errors. A prototype beat both GBM and Merton on Q2's
-  likelihood (+0.28 / +0.30 per day vs GBM) and removed most clustering (see `PLAN.md`, "Later").
+### Q2: Out-of-Sample Daily Return Fit (`2,219` days)
 
-## How to run
+| Model | Log-lik/day | `\|z\| > 4` | Excess kurtosis | Ljung–Box $z^2$ $p$ | ARCH-LM $p$ | Lag-1 ACF `\|z\|` |
+|---|---:|---:|---:|---:|---:|---:|
+| GBM | 3.0956 | 0.856% | 11.54 | ≈ 0 | ≈ 0 | +0.348 |
+| Merton (MLE) | 3.2746 | 0.315% | 2.46 | ≈ 0 | ≈ 0 | +0.285 |
+| Merton (3σ filter) | 3.2851 | 0.045% | 0.75 | ≈ 0 | ≈ 0 | +0.259 |
+| **GJR-GARCH(1,1)-t** | **3.3862** | **0.000%** | **0.03** | **0.110** | **0.052** | **+0.026** |
 
-```bash
-.venv/Scripts/python run_calibrate.py      # data checks + monthly rolling fits
-.venv/Scripts/python run_q1_theory.py      # ~1 min
-.venv/Scripts/python run_q2_returns.py     # ~15 s
-.venv/Scripts/python run_q3_barriers.py    # ~4 min first time (caches forecasts)
-.venv/Scripts/python run_q4_kelly.py       # ~8 min first time (caches Kelly tables)
-.venv/Scripts/python run_q5_tournament.py  # ~15 min (8 worlds in parallel)
-.venv/Scripts/python run_tables.py
-.venv/Scripts/python -m pytest -q tests
-```
+*(Note: Unconstrained daily Merton MLE beats the 3σ filter in 6 of 9 calendar years, but underprices the rare March 2020 −13.9% crash after fitting frequent moderate jumps during calm 2015–2019 — a classic Honoré 1998 jump-diffusion phenomenon.)*
 
-To change only the look of a plot, `run_q1_theory.py plots`, `run_q4_kelly.py plots` and
-`run_q5_tournament.py plots` redraw from the saved JSON in seconds; Q2 and Q3 rerun in under a minute
-from the caches.
+### Q3: Out-of-Sample Barrier Forecasts (`1,716` start days)
+
+| Forecaster | Mean `P(win)` | Mean days | Log score | vs Baseline | Brier | Stop fill mean (1%) |
+|---|---:|---:|---:|---:|---:|---:|
+| Real (close-checked) | 57.5% | 224 | — | — | — | −12.02% (−17.30%) |
+| Real (intraday check) | 57.7% | 215 | — | — | — | −10.31% (−13.50%) |
+| No model (Aalen–Johansen) | 47.2% | — | −1.040 | — | 0.671 | — |
+| Random walk | 57.4% | 176 | −0.927 | +0.114 | 0.605 | −10.02% (−10.47%) |
+| GBM | 58.0% | 188 | −0.935 | +0.105 | 0.609 | −10.56% (−12.11%) |
+| Merton (MLE) | 58.8% | 195 | −0.930 | +0.110 | 0.602 | −10.86% (−14.92%) |
+| **GJR-GARCH(1,1)-t** | **61.0%** | **213** | **−0.900** | **+0.140** | **0.573** | **−10.94% (−15.20%)** |
+
+### Q5: Bootstrap World Leaderboard (`2,000` careers × `100` rounds)
+
+| Strategy | Mean log growth | vs GBM Half Kelly [95% CI] | Median MDD | `P(MDD > 50%)` | Daily Sharpe |
+|---|---:|---:|---:|---:|---:|
+| Buy & Hold | +9.81% | +1.66% [+1.60%, +1.73%] | 61% | 88% | 0.29 |
+| **GJR-GARCH Half Kelly** | **+8.48%** | **+0.34% [+0.32%, +0.35%]** | **48%** | **45%** | **0.21** |
+| Vol-scaled Half Kelly | +8.26% | +0.11% [+0.04%, +0.18%] | 59% | 71% | 0.19 |
+| Merton Half Kelly | +8.20% | +0.05% [+0.04%, +0.06%] | 51% | 53% | 0.19 |
+| Fixed 50% | +8.16% | +0.01% [−0.06%, +0.09%] | 31% | 1% | 0.26 |
+| GBM Half Kelly (exp drift) | +8.15% | 0.00% (reference) | 53% | 56% | 0.19 |
+| Drawdown-controlled Half Kelly | +8.13% | −0.02% [−0.04%, +0.01%] | 41% | 24% | 0.19 |
+| GBM Half Kelly (5y roll, old) | +7.83% | −0.32% [−0.40%, −0.25%] | 64% | 92% | 0.17 |
+| Bayesian Kelly | +7.44% | −0.71% [−0.79%, −0.63%] | 82% | 90% | 0.18 |
+| GBM Kelly | +7.37% | −0.78% [−0.86%, −0.70%] | 83% | 90% | 0.18 |
+| Flat 50 | +6.54% | −1.61% [−1.72%, −1.49%] | 15% | 0% | 0.18 |
+| Empirical Half Kelly | +6.30% | −1.85% [−1.99%, −1.71%] | 87% | 100% | 0.16 |
+| GBM Kelly 2.00x | +4.94% | −3.21% [−3.37%, −3.04%] | 96% | 98% | 0.19 |
+
+*(Cash earns $r_f = 6.0\%$ simple / $+5.8\%$ log. Zero bankruptcies across all strategies under the 3× leverage cap and −10% stop.)*

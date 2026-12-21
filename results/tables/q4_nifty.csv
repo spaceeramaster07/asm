@@ -1,4 +1,6 @@
 Model,f* mean,f* range,Months f* > 3x,Months f* = 0,Excess growth over cash /yr,Half-Kelly share,Cash break-even / f*,Ruin cliff
-RandomWalk,2.25,0.00–4.71,18%,3%,+9.84%,76%,1.88,10.0x
-GBM,2.24,0.00–4.22,18%,3%,+9.89%,76%,1.73,7.0x
-Merton,2.16,0.00–3.48,17%,3%,+9.67%,76%,1.36,3.5x
+RandomWalk,1.55,0.49–2.49,0%,0%,+4.27%,75%,2.05,10.0x
+GBM,1.56,0.50–2.50,0%,0%,+4.32%,75%,2.04,7.0x
+Merton,1.58,0.51–2.48,0%,0%,+4.36%,75%,2.03,4.4x
+GJRGARCH,1.80,0.44–2.60,0%,0%,+4.72%,77%,1.76,4.0x
+Bayesian Predictive Kelly (GBM),1.49,,,,,,,

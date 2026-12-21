@@ -29,20 +29,20 @@ from barrier.bootstrap import stationary_bootstrap
 from barrier.models import MertonModel, calibrate_all
 from barrier.rng import rng_for
 
-WORLDS = ("RandomWalk", "GBM", "Merton", "Bootstrap")
+WORLDS = ("RandomWalk", "GBM", "Merton", "GJRGARCH", "Bootstrap")
 WORLD_LABEL = {"RandomWalk": "Random-walk world", "GBM": "GBM world", "Merton": "Merton world",
-               "Bootstrap": "Bootstrap world (real returns)", "Real": "Real path"}
+               "GJRGARCH": "GJR-GARCH-t world", "Bootstrap": "Bootstrap world (real returns)",
+               "Real": "Real path"}
 # model worlds wear their model's color; the two real-data views are ink (filled dot / cross)
 WORLD_COLOR = {"RandomWalk": P.MODEL_COLOR["RandomWalk"], "GBM": P.MODEL_COLOR["GBM"],
-               "Merton": P.MODEL_COLOR["Merton"], "Bootstrap": P.INK, "Real": P.INK}
+               "Merton": P.MODEL_COLOR["Merton"], "GJRGARCH": P.MODEL_COLOR["GJRGARCH"],
+               "Bootstrap": P.INK, "Real": P.INK}
 BATCH = 200
 PATH_LEN = C.ROLLING_DAYS + C.K_ROUNDS * 320
 
 
 def load_table(ds):
-    _, train, _, _ = D.load(ds)
-    m = MertonModel.calibrate(D.log_returns(train))
-    return K.load_or_build_table(ds, m.mu_J, m.sigma_J)
+    return K.load_or_build_table(ds)
 
 
 def real_chain_length(ds) -> int:
@@ -58,9 +58,10 @@ def concat(results):
                            bh_ex_sum=f("bh_ex_sum", 0), bh_ex_sq=f("bh_ex_sq", 0), rf=results[0].rf)
 
 
-def misestimation(true_model, res: TN.CareerResult, rf: float) -> dict:
+def misestimation(true_model, res: TN.CareerResult, rf: float, ds_key: str = "") -> dict:
     """Trader's GBM Kelly vs the true world's Kelly, and the growth it costs."""
-    o = K.compress(T.exit_distribution(true_model))
+    xd = T.exit_distribution(true_model, rng=rng_for(ds_key, "misest", true_model.name))
+    o = K.compress(xd)
     f_true = K.kelly_fraction(o, rf)
     fs = np.round(np.arange(0, C.F_GRID_MAX + 1e-9, 0.02), 4)
     curve = K.growth_curve(o, fs, rf)
@@ -68,7 +69,7 @@ def misestimation(true_model, res: TN.CareerResult, rf: float) -> dict:
     f_raw = res.f_gbm_raw[np.isfinite(res.f_gbm_raw)]
     out = {"f_true": f_true, "g_true_star": g_star, "fs": fs.tolist(),
            "g_true_curve": [float(v) if np.isfinite(v) else None for v in curve],
-           "ruin_cliff": K.ruin_cliff(T.exit_distribution(true_model)),
+           "ruin_cliff": K.ruin_cliff(xd),
            "ratio_pct": {str(q): float(np.percentile(f_raw / max(f_true, 1e-9), q))
                          for q in (5, 10, 25, 50, 75, 90, 95)},
            "f_used_hist": np.histogram(np.minimum(f_raw, C.F_GRID_MAX), bins=60,
@@ -110,7 +111,7 @@ def run_world(args) -> dict:
     out["cagr_at_k_real"] = {n: ((np.maximum(res.W[i, :, k_real], 1e-12) / C.W0) ** (1 / yrs) - 1).tolist()
                              for i, n in enumerate(res.names)}
     if world != "Bootstrap":
-        out["misestimation"] = misestimation(true[world], res, ds.rf)
+        out["misestimation"] = misestimation(true[world], res, ds.rf, ds_key=ds.key)
     out["seconds"] = time.time() - t0
     return out
 

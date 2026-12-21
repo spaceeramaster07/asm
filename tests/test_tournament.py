@@ -21,7 +21,13 @@ class ConstTable:
     def f_gbm(self, mu, sigma):
         return np.full(np.atleast_1d(mu).shape, self.f)
 
-    def f_merton(self, mu, sigma, lam):
+    def f_bayesian(self, mu, sigma, se):
+        return np.full(np.atleast_1d(mu).shape, self.f)
+
+    def f_merton(self, mu, sigma, lam, sigma_J=None):
+        return np.full(np.atleast_1d(mu).shape, self.f)
+
+    def f_garch(self, mu, sigma_uncond, sigma_cur):
         return np.full(np.atleast_1d(mu).shape, self.f)
 
 
@@ -174,3 +180,24 @@ def test_aalen_johansen_baseline_unbiased_and_no_lookahead():
     assert abs(mean_p[0] - xd.p_win) < 0.04
     assert abs(mean_p[1] - xd.p_ruin) < 0.04
     assert abs(mean_p[2] - xd.p_timeout) < 0.015
+
+
+def test_bayesian_kelly_shrinks_with_drift_uncertainty():
+    from barrier import kelly as K
+    from barrier import theory as T
+    f_plug = min(K.kelly_fraction(K.compress(T.exit_distribution(K._gbm_from(0.14, 0.16), n=K.TABLE_GRID_N)), 0.06),
+                 C.LEVERAGE_CAP)
+    f_low_se = K.bayesian_kelly_direct(0.14, 0.16, 0.005, 0.06)
+    f_hi_se = K.bayesian_kelly_direct(0.14, 0.16, 0.08, 0.06)
+    assert abs(f_low_se - f_plug) < 0.08
+    assert 0.0 <= f_hi_se < f_low_se
+
+
+def test_precompute_garch_vol_no_lookahead():
+    rng = np.random.default_rng(5)
+    r1 = rng.normal(0.0004, 0.01, (2, BURN + 500))
+    r2 = r1.copy()
+    r2[:, BURN + 50:] = -0.05
+    v1 = TN.precompute_garch_vol(r1, burn=BURN)
+    v2 = TN.precompute_garch_vol(r2, burn=BURN)
+    assert np.allclose(v1[:, :BURN + 50], v2[:, :BURN + 50], atol=1e-12)

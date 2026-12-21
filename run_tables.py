@@ -12,8 +12,8 @@ import pandas as pd
 from barrier import config as C
 
 TABLE_DIR = C.RESULTS_DIR / "tables"
-MODELS = ("RandomWalk", "GBM", "Merton")
-WORLDS = ("Bootstrap", "Merton", "GBM", "RandomWalk")
+MODELS = ("RandomWalk", "GBM", "Merton", "GJRGARCH")
+WORLDS = ("Bootstrap", "GJRGARCH", "Merton", "GBM", "RandomWalk")
 
 
 def load(name):
@@ -49,8 +49,19 @@ def q2(ds):
                      "JB p": f"{s['jb_p']:.1e}", "Ljung-Box z² p": f"{s['ljung_box_z2_p']:.1e}",
                      "ARCH-LM p": f"{s['arch_lm_p']:.1e}", "Berkowitz p": f"{s['berkowitz_p']:.1e}",
                      "ACF |z| lag 1": f"{s['acf_abs_z_lag1']:+.3f}"})
-    md = r["merton_minus_gbm"]
-    rows.append({"Model": "Merton − GBM", "Log-lik/day": f"{md['mean_per_day']:+.4f} {ci(md['ci95'])}"})
+    if "merton_3sigma_diagnostic" in r:
+        s3 = r["merton_3sigma_diagnostic"]
+        rows.append({"Model": "Merton (3σ filter)", "Log-lik/day": f"{s3['loglik_mean']:.4f}",
+                     "|z|>3": pct(s3["share_gt3"], 2), "|z|>4": pct(s3["share_gt4"], 3),
+                     "Excess kurtosis of z": f"{s3['exkurt']:.2f}", "JB p": f"{s3['jb_p']:.1e}",
+                     "Ljung-Box z² p": f"{s3['ljung_box_z2_p']:.1e}", "ARCH-LM p": f"{s3['arch_lm_p']:.1e}",
+                     "Berkowitz p": f"{s3['berkowitz_p']:.1e}", "ACF |z| lag 1": f"{s3['acf_abs_z_lag1']:+.3f}"})
+    for label, key in [("Merton (MLE) − GBM", "merton_minus_gbm"),
+                       ("GJR-GARCH-t − GBM", "garch_minus_gbm"),
+                       ("GJR-GARCH-t − Merton (MLE)", "garch_minus_merton")]:
+        if key in r:
+            md = r[key]
+            rows.append({"Model": label, "Log-lik/day": f"{md['mean_per_day']:+.4f} {ci(md['ci95'])}"})
     rows.append({"Model": "Random walk", "Log-lik/day": "not scored (two-point distribution)"})
     return pd.DataFrame(rows)
 
@@ -83,6 +94,8 @@ def q4(ds):
     r = load(f"q4_{ds.key}.json")
     rows = []
     for m in MODELS:
+        if m not in r["summary"]:
+            continue
         s = r["summary"][m]
         rows.append({"Model": m, "f* mean": f"{s['f_star_mean']:.2f}", "f* range": f"{s['f_star_min']:.2f}–{s['f_star_max']:.2f}",
                      "Months f* > 3x": pct(s["share_months_f_above_cap"], 0), "Months f* = 0": pct(s["share_months_f_zero"], 0),
@@ -90,6 +103,8 @@ def q4(ds):
                      "Half-Kelly share": pct(s["half_share_median"], 0),
                      "Cash break-even / f*": f"{s['breakeven_over_fstar_median']:.2f}" if s["breakeven_over_fstar_median"] else "-",
                      "Ruin cliff": f"{s['ruin_cliff_median']:.1f}x"})
+    if "f_star_bayes_mean" in r["summary"].get("GBM", {}):
+        rows.append({"Model": "Bayesian Predictive Kelly (GBM)", "f* mean": f"{r['summary']['GBM']['f_star_bayes_mean']:.2f}"})
     return pd.DataFrame(rows)
 
 
@@ -105,7 +120,8 @@ def q5(ds, k):
                "Median MDD": pct(b["mdd_median"], 0), "P(MDD>50%)": pct(b["p_mdd_gt_50"], 0),
                "P(bust)": pct(b["p_bust"], 1), "Sharpe": f"{b['sharpe_median']:.2f}"}
         for w in WORLDS[1:]:
-            row[f"{w} world log growth"] = sgn(r["worlds"][w]["metrics"][f"K{k}"][n]["log_growth_mean"])
+            if w in r["worlds"]:
+                row[f"{w} world log growth"] = sgn(r["worlds"][w]["metrics"][f"K{k}"][n]["log_growth_mean"])
         rl = r["real"]["strategies"][n]
         row["Real path CAGR"] = f"{sgn(rl['cagr_offset0'], 1)} ({sgn(rl['cagr_range'][0], 1)}..{sgn(rl['cagr_range'][1], 1)})"
         pc = r["real_percentile_in_bootstrap"].get(n)
