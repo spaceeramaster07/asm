@@ -7,8 +7,13 @@ import matplotlib.ticker as tk  # noqa: E402
 SURFACE, INK, INK2, GRID = "#fcfcfb", "#0b0b0b", "#52514e", "#e4e3df"
 # categorical slots in fixed order
 CAT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
-MODEL_COLOR = {"RandomWalk": CAT[0], "GBM": CAT[1], "Merton": CAT[2]}
-MODEL_LABEL = {"RandomWalk": "Random walk", "GBM": "GBM", "Merton": "Merton jump-diffusion"}
+MODEL_COLOR = {"RandomWalk": CAT[0], "GBM": CAT[1], "Merton": CAT[2], "GJRGARCH": CAT[6]}
+MODEL_LABEL = {
+    "RandomWalk": "Random walk",
+    "GBM": "GBM",
+    "Merton": "Merton jump-diffusion",
+    "GJRGARCH": "GJR-GARCH(1,1)-t",
+}
 
 
 def new_fig(ncols=1, nrows=1, w=5.6, h=4.2, sharey=False):

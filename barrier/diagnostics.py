@@ -13,25 +13,33 @@ from scipy import stats
 
 from . import config as C
 
-SCORED_MODELS = ("GBM", "Merton")
+SCORED_MODELS = ("GBM", "Merton", "GJRGARCH")
 
 
-def score_days(grid, returns) -> dict:
+def score_days(grid, returns, models: tuple[str, ...] | None = None) -> dict:
     """Per-day log-likelihood and PIT residual for each scored model.
 
     `returns`: Series of daily log returns covering the scored days. Days without an earlier fit are
-    dropped. Returns {"dates", model: {"loglik", "z"}}."""
+    dropped. For stateful models (GJRGARCH), conditional variance is filtered causally day-by-day
+    within each month starting from h_next at the fit date (zero look-ahead)."""
     pos = grid.index_for(returns.index, strictly_before=True)
     keep = pos >= 0
     r, pos = returns.to_numpy()[keep], pos[keep]
     out = {"dates": returns.index[keep]}
-    for name in SCORED_MODELS:
+    available = set(grid.fits[0].keys()) if grid.fits else set()
+    chosen = models if models is not None else tuple(m for m in SCORED_MODELS if m in available)
+    for name in chosen:
         ll, u = np.empty(len(r)), np.empty(len(r))
         for k in np.unique(pos):
             m = grid.fits[k][name]
             sel = pos == k
-            ll[sel] = m.daily_logpdf(r[sel])
-            u[sel] = m.daily_cdf(r[sel])
+            if hasattr(m, "filter_path"):
+                ll_k, u_k, _, _ = m.filter_path(r[sel])
+                ll[sel] = ll_k
+                u[sel] = u_k
+            else:
+                ll[sel] = m.daily_logpdf(r[sel])
+                u[sel] = m.daily_cdf(r[sel])
         z = stats.norm.ppf(np.clip(u, 1e-12, 1 - 1e-12))
         out[name] = {"loglik": ll, "z": z}
     return out

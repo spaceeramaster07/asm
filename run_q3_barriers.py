@@ -177,6 +177,21 @@ def run(ds) -> dict:
                                          "p01": q(0.01)}
         out["stop_fill"]["models"][m]["_dist"] = (r_all[o], w_all[o])
 
+    # ---------------- intraday vs close-only reality check (uses scanner.scan mode='intraday')
+    ov_intra = S.overlapping(S.scan(test, mode="intraday"))
+    intra_ruin = ov_intra.ret.to_numpy()[ov_intra.outcome.to_numpy() == RUIN]
+    out["intraday_diagnostic"] = {
+        "n_starts": int(len(ov_intra)),
+        "p_win": float((ov_intra.outcome == WIN).mean()),
+        "p_ruin": float((ov_intra.outcome == RUIN).mean()),
+        "p_timeout": float((ov_intra.outcome == TIMEOUT).mean()),
+        "tau_mean": float(ov_intra.tau.mean()),
+        "stop_fill_mean": float(intra_ruin.mean()),
+        "stop_fill_p01": float(np.percentile(intra_ruin, 1)),
+        "gap_share": float(ov_intra.gap.mean()),
+        "ambiguous_share": float(ov_intra.ambiguous.mean()),
+    }
+
     report(ds, out)
     plot_scores(ds, out)
     plot_calibration(ds, out)
@@ -209,9 +224,9 @@ def report(ds, out) -> None:
         pit = f"{s['pit_bins_outside_ci']}/10" if "pit_bins_outside_ci" in s else "-"
         print(f"{m:<34}{s['pred_p_win']:>8.1%}{days:>6}{s['log_score']:>11.3f}{vbs:>28}"
               f"{s['brier']:>8.3f}{pit:>13}")
-    for m in ("RandomWalk", "Merton"):
+    for m in ("RandomWalk", "Merton", "GJRGARCH"):
         v = out["models"][m]["vs GBM"]
-        print(f"  {m} - GBM: log {v['log_diff']:+.4f} [{v['log_diff_ci'][0]:+.4f}, "
+        print(f"  {m:<11} - GBM: log {v['log_diff']:+.4f} [{v['log_diff_ci'][0]:+.4f}, "
               f"{v['log_diff_ci'][1]:+.4f}]   Brier {v['brier_diff']:+.4f} "
               f"[{v['brier_diff_ci'][0]:+.4f}, {v['brier_diff_ci'][1]:+.4f}]")
     sf = out["stop_fill"]
@@ -220,6 +235,10 @@ def report(ds, out) -> None:
           f" (n = {sf['real']['n']})")
     for m, v in sf["models"].items():
         print(f"  {m:<11} mean {v['mean']:+.2%}   5% {v['p05']:+.2%}   1% {v['p01']:+.2%}")
+    idg = out["intraday_diagnostic"]
+    print(f"intraday check: win {idg['p_win']:.1%}, ruin {idg['p_ruin']:.1%}, timeout {idg['p_timeout']:.1%}, "
+          f"mean days {idg['tau_mean']:.0f}, stop fill mean {idg['stop_fill_mean']:+.2%} "
+          f"(1% {idg['stop_fill_p01']:+.2%}, gap exits {idg['gap_share']:.1%}, ambiguous {idg['ambiguous_share']:.2%})")
 
 
 LABEL = {**P.MODEL_LABEL, BASELINE: "No model"}
@@ -244,10 +263,9 @@ def plot_scores(ds, out) -> None:
 
 
 def plot_calibration(ds, out) -> None:
-    fig, axes = P.new_fig(w=5.6, h=4.8)
+    fig, axes = P.new_fig(w=5.8, h=4.8)
     ax = axes[0, 0]
-    # GBM and the random walk forecast almost exactly like Merton, so only Merton is drawn
-    for m, off in (("Merton", -0.004), (BASELINE, 0.004)):
+    for m, off in (("GJRGARCH", -0.005), ("Merton", 0.0), (BASELINE, 0.005)):
         rows = out["calibration"][m]
         x = np.array([r["pred"] for r in rows]) + off
         yv = [r["real"] for r in rows]
@@ -255,9 +273,7 @@ def plot_calibration(ds, out) -> None:
         ax.errorbar(x, yv, yerr=err, fmt="o-", color=COLOR[m], ms=6, lw=2, capsize=3,
                     elinewidth=1.2, label=f"{LABEL[m]} forecast", mec=P.SURFACE, mew=1.5)
     ax.plot([0, 1], [0, 1], color=P.INK2, lw=0.9, ls="--", label="perfect calibration")
-    ax.text(0.98, 0.03, "GBM and random walk: same as Merton within 1 point",
-            transform=ax.transAxes, ha="right", fontsize=7.5, color=P.INK2)
-    ax.set_xlim(0, 1)
+    ax.set_xlim(0.2, 0.9)
     ax.set_ylim(0, 1)
     P.pct_axis(ax.xaxis)
     P.pct_axis(ax.yaxis)
@@ -268,7 +284,7 @@ def plot_calibration(ds, out) -> None:
 
 
 def plot_pit(ds, out) -> None:
-    fig, axes = P.new_fig(ncols=3, w=3.8, h=3.4, sharey=True)
+    fig, axes = P.new_fig(ncols=len(MODELS), w=3.3, h=3.4, sharey=True)
     x = np.arange(10) * 0.1 + 0.05
     for ax, m in zip(axes[0], MODELS):
         s = out["models"][m]

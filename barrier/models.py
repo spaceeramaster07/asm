@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy import optimize, special, stats
 
 from . import config as C
 from . import theory as T
@@ -58,10 +58,11 @@ class GBMModel:
         return self.sigma / math.sqrt(self.n_obs * C.DT)
 
     @classmethod
-    def calibrate(cls, r: pd.Series) -> "GBMModel":
+    def calibrate(cls, r: pd.Series, mean_d: float | None = None, n_drift: int | None = None) -> "GBMModel":
         m = sample_moments(r)
-        nu, sigma = _annualise(m["mean"], m["var"])
-        return cls(nu=nu, sigma=sigma, n_obs=m["n"])
+        md = m["mean"] if mean_d is None else float(mean_d)
+        nu, sigma = _annualise(md, m["var"])
+        return cls(nu=nu, sigma=sigma, n_obs=m["n"] if n_drift is None else int(n_drift))
 
     def increments(self, rng: np.random.Generator, shape) -> np.ndarray:
         return self.nu * C.DT + self.sigma * math.sqrt(C.DT) * rng.standard_normal(shape)
@@ -101,16 +102,17 @@ class RandomWalkModel:
     name = "RandomWalk"
 
     @classmethod
-    def calibrate(cls, r: pd.Series) -> "RandomWalkModel":
+    def calibrate(cls, r: pd.Series, mean_d: float | None = None) -> "RandomWalkModel":
         """Exact mean AND variance match of the daily step:
             mean = (2p-1) dx = nu dt,   var = dx^2 - (nu dt)^2 = sigma^2 dt
         =>  dx = sqrt(sigma^2 dt + (nu dt)^2),   p = (1 + nu dt / dx) / 2.
         (The draft's dx = sigma sqrt(dt) matches the mean but under-shoots the variance by
         (nu dt)^2 - negligible here, but this version is exact at no cost.)"""
         m = sample_moments(r)
-        nu, sigma = _annualise(m["mean"], m["var"])
-        dx = math.sqrt(m["var"] + m["mean"] ** 2)
-        p = 0.5 * (1 + m["mean"] / dx)
+        md = m["mean"] if mean_d is None else float(mean_d)
+        nu, sigma = _annualise(md, m["var"])
+        dx = math.sqrt(m["var"] + md ** 2)
+        p = 0.5 * (1 + md / dx)
         B = int(round(C.B_LOG / dx))
         A = int(round(-C.A_LOG / dx))
         return cls(dx=dx, p=p, A=A, B=B, nu=nu, sigma=sigma)
@@ -159,6 +161,7 @@ class MertonModel:
     jump_dates: list = field(default_factory=list)
     jump_sizes: list = field(default_factory=list)
     filter_iterations: int = 0
+    method: str = "filter"
 
     name = "Merton"
 
@@ -172,7 +175,16 @@ class MertonModel:
         return self.nu_d + 0.5 * self.sigma_d ** 2 + self.lam * self.k
 
     @classmethod
-    def calibrate(cls, r: pd.Series, k_sigma: float = C.JUMP_K) -> "MertonModel":
+    def calibrate(cls, r: pd.Series, k_sigma: float = C.JUMP_K, mean_d: float | None = None,
+                  method: str = "filter") -> "MertonModel":
+        """Calibrate Merton jump-diffusion via 'filter' (iterated k-sigma + moment match) or 'mle'."""
+        if method == "mle":
+            return cls.calibrate_mle(r, mean_d=mean_d)
+        return cls.calibrate_filter(r, k_sigma=k_sigma, mean_d=mean_d)
+
+    @classmethod
+    def calibrate_filter(cls, r: pd.Series, k_sigma: float = C.JUMP_K,
+                         mean_d: float | None = None) -> "MertonModel":
         """Iterated k-sigma filter, then moment-match the diffusion part.
 
         1. Flag |r - m| > k*s using m, s from the *currently normal* days; repeat until the
@@ -180,11 +192,11 @@ class MertonModel:
         2. lam = #jump days / years.  Jump-day return = diffusion + jump, so
            mu_J = mean(r_jump) - m,  sigma_J^2 = var(r_jump) - s^2.
         3. Choose the diffusion (nu_d, sigma_d) so the model's daily mean and variance equal the
-           sample's exactly:
-              mean: nu_d dt + lam dt mu_J                      = sample mean
+           target mean (or sample mean) and sample variance exactly:
+              mean: nu_d dt + lam dt mu_J                      = target mean
               var : sigma_d^2 dt + lam dt (mu_J^2 + sigma_J^2) = sample var
         """
-        x = r.to_numpy()
+        x = r.to_numpy() if hasattr(r, "to_numpy") else np.asarray(r, float)
         mask = np.ones(len(x), dtype=bool)
         it = 0
         for it in range(1, 101):
@@ -207,18 +219,78 @@ class MertonModel:
             sigma_J = math.sqrt(max(J.var(ddof=1) - s ** 2, 1e-8)) if n_j > 1 else 0.0
 
         sm = sample_moments(x)
+        md = sm["mean"] if mean_d is None else float(mean_d)
         lam_dt = lam * C.DT
         var_d = sm["var"] - lam_dt * (mu_J ** 2 + sigma_J ** 2)
         if var_d <= 0:
             raise ValueError("jump component explains more than all variance; raise k_sigma")
-        nu_d = (sm["mean"] - lam_dt * mu_J) / C.DT
+        nu_d = (md - lam_dt * mu_J) / C.DT
         sigma_d = math.sqrt(var_d / C.DT)
 
+        j_dates = [str(d.date()) for d in r.index[jumps]] if hasattr(r, "index") else []
         return cls(nu_d=nu_d, sigma_d=sigma_d, lam=lam, mu_J=mu_J, sigma_J=sigma_J,
                    sigma_d_filter=s / math.sqrt(C.DT), n_jumps=n_j,
-                   jump_dates=[str(d.date()) for d in r.index[jumps]],
+                   jump_dates=j_dates,
                    jump_sizes=[float(v) for v in x[jumps]],
-                   filter_iterations=it)
+                   filter_iterations=it, method="filter")
+
+    @classmethod
+    def calibrate_mle(cls, r: pd.Series | np.ndarray, mean_d: float | None = None) -> "MertonModel":
+        """Exact Maximum Likelihood on the Poisson-normal mixture daily log-density.
+
+        Constrains total daily log-mean (nu_d * dt + lam * dt * mu_J) = mean_d (or sample mean)
+        so drift stays aligned across models while (sigma_d, lam, mu_J, sigma_J) are fit by MLE."""
+        x = r.to_numpy() if hasattr(r, "to_numpy") else np.asarray(r, float)
+        dt = C.DT
+        md = float(x.mean()) if mean_d is None else float(mean_d)
+        s0 = float(x.std(ddof=1) / math.sqrt(dt))
+
+        def nll(theta):
+            lsd, llam, mu_j, lsj = theta
+            sd = math.exp(lsd)
+            lam = math.exp(llam)
+            sj = math.exp(lsj)
+            ld = lam * dt
+            n_max = min(max(int(ld + 8 * math.sqrt(max(ld, 1e-6)) + 6), 8), 25)
+            n = np.arange(n_max + 1, dtype=float)
+            log_w = stats.poisson.logpmf(n, ld)
+            m = (md - ld * mu_j) + n * mu_j
+            v = sd * sd * dt + n * sj * sj
+            diff = x[None, :] - m[:, None]
+            lp = log_w[:, None] - 0.5 * (np.log(2 * np.pi * v[:, None]) + (diff * diff) / v[:, None])
+            return -float(special.logsumexp(lp, axis=0).sum())
+
+        bounds = [
+            (math.log(0.02), math.log(1.5)),
+            (math.log(0.05), math.log(200.0)),
+            (-0.15, 0.15),
+            (math.log(0.002), math.log(0.25)),
+        ]
+        # Multi-start: frequent-moderate jump start + 3-sigma filter start
+        inits = [
+            [math.log(max(0.75 * s0, 0.03)), math.log(15.0), -0.005, math.log(0.02)],
+            [math.log(max(0.85 * s0, 0.03)), math.log(3.0), -0.02, math.log(0.03)],
+        ]
+        try:
+            f0 = cls.calibrate_filter(r, mean_d=md)
+            if f0.n_jumps > 1:
+                inits.append([
+                    math.log(np.clip(f0.sigma_d, 0.025, 1.4)),
+                    math.log(np.clip(f0.lam, 0.1, 180.0)),
+                    float(np.clip(f0.mu_J, -0.14, 0.14)),
+                    math.log(np.clip(f0.sigma_J, 0.003, 0.24)),
+                ])
+        except ValueError:
+            pass
+        best = None
+        for x0 in inits:
+            res = optimize.minimize(nll, x0, method="L-BFGS-B", bounds=bounds)
+            if best is None or res.fun < best.fun:
+                best = res
+        lsd, llam, mu_j, lsj = best.x
+        sd, lam, sj = float(math.exp(lsd)), float(math.exp(llam)), float(math.exp(lsj))
+        nu_d = (md - lam * dt * mu_j) / dt
+        return cls(nu_d=nu_d, sigma_d=sd, lam=lam, mu_J=float(mu_j), sigma_J=sj, method="mle")
 
     def increments(self, rng: np.random.Generator, shape) -> np.ndarray:
         diff = self.nu_d * C.DT + self.sigma_d * math.sqrt(C.DT) * rng.standard_normal(shape)
@@ -269,12 +341,221 @@ class MertonModel:
         return s.groupby(s.index.year).sum().astype(int).to_dict()
 
 
-def calibrate_all(r: pd.Series) -> dict:
-    return {
-        "RandomWalk": RandomWalkModel.calibrate(r),
-        "GBM": GBMModel.calibrate(r),
-        "Merton": MertonModel.calibrate(r),
+# =============================================================== Model D: GJR-GARCH(1,1)-t
+@dataclass
+class GJRGARCHModel:
+    """Asymmetric GJR-GARCH(1,1) with unit-variance Student-t innovations:
+        r_t     = mean_d + eps_t,        eps_t = sqrt(h_t) * z_t,   z_t ~ t_df (Var = 1)
+        h_t     = omega + (alpha + gamma * 1_{eps_{t-1} < 0}) * eps_{t-1}^2 + beta * h_{t-1}
+    Captures volatility clustering (alpha, beta), leverage effect (gamma > 0: down days spike
+    volatility near the -10% stop), and fat tails (Student-t df)."""
+    mean_d: float      # daily log-return mean
+    omega: float
+    alpha: float
+    gamma: float
+    beta: float
+    df: float          # Student-t degrees of freedom (> 2)
+    h_next: float      # one-step-ahead filtered daily variance at end of calibration window
+    n_obs: int = C.ROLLING_DAYS
+
+    name = "GJRGARCH"
+
+    @property
+    def persistence(self) -> float:
+        return self.alpha + 0.5 * self.gamma + self.beta
+
+    @property
+    def h_uncond(self) -> float:
+        return self.omega / max(1.0 - self.persistence, 1e-4)
+
+    @property
+    def sigma_uncond(self) -> float:
+        return math.sqrt(self.h_uncond / C.DT)
+
+    @property
+    def sigma_current(self) -> float:
+        return math.sqrt(self.h_next / C.DT)
+
+    @property
+    def sigma(self) -> float:
+        return self.sigma_current
+
+    @property
+    def nu(self) -> float:
+        return self.mean_d / C.DT
+
+    @property
+    def mu(self) -> float:
+        return self.nu + 0.5 * self.sigma_uncond ** 2
+
+    @classmethod
+    def calibrate(cls, r: pd.Series | np.ndarray, mean_d: float | None = None,
+                  n_drift: int | None = None) -> "GJRGARCHModel":
+        x = r.to_numpy() if hasattr(r, "to_numpy") else np.asarray(r, float)
+        md = float(x.mean()) if mean_d is None else float(mean_d)
+        eps = x - md
+        e2 = eps * eps
+        neg = (eps < 0).astype(float)
+        v0 = float(np.var(eps, ddof=1))
+        T_len = len(eps)
+
+        def _filter_var(omega, alpha, gamma, beta):
+            h = np.empty(T_len)
+            h[0] = v0
+            for t in range(1, T_len):
+                h[t] = omega + (alpha + gamma * neg[t - 1]) * e2[t - 1] + beta * h[t - 1]
+            return h
+
+        def nll(theta):
+            omega, alpha, gamma, beta, df = theta
+            if (omega <= 0 or alpha < 0 or beta < 0 or alpha + gamma < 0
+                    or alpha + 0.5 * gamma + beta >= 0.998 or df <= 2.1):
+                return 1e12
+            h = _filter_var(omega, alpha, gamma, beta)
+            if not np.all(np.isfinite(h)) or np.any(h <= 1e-12):
+                return 1e12
+            scale = np.sqrt(h * (df - 2.0) / df)
+            return -float(stats.t.logpdf(eps, df=df, scale=scale).sum())
+
+        bounds = [
+            (1e-9, max(v0 * 5.0, 1e-4)),
+            (0.0, 0.5),
+            (-0.2, 0.5),
+            (0.0, 0.995),
+            (2.2, 80.0),
+        ]
+        inits = [
+            [v0 * 0.05, 0.03, 0.08, 0.88, 8.0],
+            [v0 * 0.03, 0.01, 0.14, 0.86, 6.0],
+        ]
+        best = None
+        for x0 in inits:
+            res = optimize.minimize(nll, x0, method="L-BFGS-B", bounds=bounds)
+            if best is None or res.fun < best.fun:
+                best = res
+        omega, alpha, gamma, beta, df = [float(v) for v in best.x]
+        h = _filter_var(omega, alpha, gamma, beta)
+        h_next = float(omega + (alpha + gamma * neg[-1]) * e2[-1] + beta * h[-1])
+        return cls(mean_d=md, omega=omega, alpha=alpha, gamma=gamma, beta=beta,
+                   df=df, h_next=max(h_next, 1e-10),
+                   n_obs=len(x) if n_drift is None else int(n_drift))
+
+    def filter_path(self, r_obs: np.ndarray, h0: float | None = None
+                    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Strictly causal day-by-day filtering on out-of-sample returns.
+        Returns (loglik, pit_u, h_used, h_after)."""
+        r_obs = np.asarray(r_obs, float)
+        n = len(r_obs)
+        ll = np.empty(n)
+        u = np.empty(n)
+        h_used = np.empty(n)
+        h_cur = self.h_next if h0 is None else float(h0)
+        c_t = math.sqrt((self.df - 2.0) / self.df)
+        om, al, ga, be, md, df = self.omega, self.alpha, self.gamma, self.beta, self.mean_d, self.df
+        for i in range(n):
+            h_used[i] = h_cur
+            sc = math.sqrt(max(h_cur, 1e-12)) * c_t
+            e = r_obs[i] - md
+            ll[i] = stats.t.logpdf(e, df=df, scale=sc)
+            u[i] = stats.t.cdf(e, df=df, scale=sc)
+            h_cur = om + (al + ga * (1.0 if e < 0.0 else 0.0)) * (e * e) + be * h_cur
+        return ll, u, h_used, float(h_cur)
+
+    def increments(self, rng: np.random.Generator, shape, h0: float | None = None) -> np.ndarray:
+        """Simulate stateful GJR-GARCH(1,1)-t daily log-return paths of shape (n_paths, n_days) or (n_days,)."""
+        one_d = isinstance(shape, int) or len(shape) == 1
+        n_paths, n_days = (1, shape if isinstance(shape, int) else shape[0]) if one_d else shape
+        r = np.empty((n_paths, n_days))
+        h = np.full(n_paths, self.h_next if h0 is None else float(h0))
+        c_t = math.sqrt((self.df - 2.0) / self.df)
+        om, al, ga, be, md, df = self.omega, self.alpha, self.gamma, self.beta, self.mean_d, self.df
+        for t in range(n_days):
+            z = rng.standard_t(df, size=n_paths) * c_t
+            eps = np.sqrt(h) * z
+            r[:, t] = md + eps
+            h = om + (al + ga * (eps < 0.0)) * (eps * eps) + be * h
+        return r[0] if one_d else r
+
+    def simulate_exit_distribution(self, cap: int = C.CAP_DAYS, n_paths: int = 40_000,
+                                   rng: np.random.Generator | None = None,
+                                   h0: float | None = None) -> T.ExitDistribution:
+        """Vectorized stateful Monte Carlo exit distribution starting from current variance h_next."""
+        rng = rng or np.random.default_rng(C.SEED)
+        a, b = C.A_LOG, C.B_LOG
+        x = np.zeros(n_paths)
+        h = np.full(n_paths, self.h_next if h0 is None else float(h0))
+        alive = np.arange(n_paths)
+        day = np.full(n_paths, cap, dtype=np.int64)
+        lr = np.empty(n_paths)
+        oc = np.full(n_paths, T.TIMEOUT, dtype=np.int8)
+        c_t = math.sqrt((self.df - 2.0) / self.df)
+        om, al, ga, be, md, df = self.omega, self.alpha, self.gamma, self.beta, self.mean_d, self.df
+        for t in range(1, cap + 1):
+            if alive.size == 0:
+                break
+            z = rng.standard_t(df, size=alive.size) * c_t
+            eps = np.sqrt(h) * z
+            x = x + md + eps
+            up = x >= b
+            dn = x <= a
+            hit = up | dn
+            if hit.any():
+                idx = alive[hit]
+                day[idx] = t
+                lr[idx] = x[hit]
+                oc[idx] = np.where(up[hit], T.WIN, T.RUIN)
+                keep = ~hit
+                alive = alive[keep]
+                x = x[keep]
+                h = h[keep]
+                eps = eps[keep]
+            if alive.size:
+                h = om + (al + ga * (eps < 0.0)) * (eps * eps) + be * h
+        if alive.size:
+            lr[alive] = x
+        # Compress onto (day, outcome, rounded log_ret) bins matching ExitDistribution format
+        key_lr = np.round(lr / 0.0025).astype(np.int64)
+        key = np.stack([day, oc.astype(np.int64), key_lr], axis=1)
+        uniq, inv = np.unique(key, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        cnt = np.bincount(inv)
+        mean_lr = np.bincount(inv, weights=lr) / cnt
+        return T.ExitDistribution(uniq[:, 0].astype(np.int64), mean_lr,
+                                  uniq[:, 1].astype(np.int8), cnt / float(n_paths), cap)
+
+    def moments(self) -> dict:
+        v = self.h_uncond
+        exk = 6.0 / (self.df - 4.0) if self.df > 4.0 else float("inf")
+        return {"mean": self.mean_d, "var": v, "skew": 0.0, "exkurt": exk}
+
+    def theory(self) -> dict:
+        return {}
+
+
+def decoupled_daily_mean(r_drift: pd.Series, r_vol: pd.Series) -> float:
+    """Estimate arithmetic drift on `r_drift` (expanding) and convert to daily log-mean at
+    `r_vol`'s variance:  mean_d = (mu_drift - 0.5 * sigma_vol^2) * dt.
+    When r_drift is identical to r_vol, this equals r_vol.mean() identically."""
+    md_d = float(r_drift.mean())
+    vd_d = float(r_drift.var(ddof=1))
+    vv_d = float(r_vol.var(ddof=1))
+    return md_d + 0.5 * (vd_d - vv_d)
+
+
+def calibrate_all(r: pd.Series, r_drift: pd.Series | None = None,
+                  merton_method: str = "mle", include_garch: bool = True) -> dict:
+    r_d = r if r_drift is None else r_drift
+    mean_d = decoupled_daily_mean(r_d, r)
+    n_drift = len(r_d)
+    out = {
+        "RandomWalk": RandomWalkModel.calibrate(r, mean_d=mean_d),
+        "GBM": GBMModel.calibrate(r, mean_d=mean_d, n_drift=n_drift),
+        "Merton": MertonModel.calibrate(r, mean_d=mean_d, method=merton_method),
+        "Merton3s": MertonModel.calibrate_filter(r, mean_d=mean_d),
     }
+    if include_garch:
+        out["GJRGARCH"] = GJRGARCHModel.calibrate(r, mean_d=mean_d, n_drift=n_drift)
+    return out
 
 
 def rolling_window_returns(full_returns: pd.Series, entry_date, window: int = C.ROLLING_DAYS) -> pd.Series:
@@ -285,9 +566,14 @@ def rolling_window_returns(full_returns: pd.Series, entry_date, window: int = C.
     return r
 
 
-def calibrate_rolling_at(full_returns: pd.Series, entry_date, window: int = C.ROLLING_DAYS) -> dict:
-    """Calibrate all three models on the trailing `window` trading days up to `entry_date`."""
-    return calibrate_all(rolling_window_returns(full_returns, entry_date, window))
+def calibrate_rolling_at(full_returns: pd.Series, entry_date, window: int = C.ROLLING_DAYS,
+                         drift_mode: str = "expanding", merton_method: str = "mle",
+                         include_garch: bool = True) -> dict:
+    """Calibrate all models at `entry_date` using trailing `window` days for vol/shape and
+    `drift_mode` ('expanding' = all past returns up to entry_date; 'rolling' = same window) for drift."""
+    r_vol = rolling_window_returns(full_returns, entry_date, window)
+    r_drift = full_returns.loc[:entry_date] if drift_mode == "expanding" else r_vol
+    return calibrate_all(r_vol, r_drift=r_drift, merton_method=merton_method, include_garch=include_garch)
 
 
 @dataclass
@@ -297,6 +583,7 @@ class CalibrationGrid:
     dates: pd.DatetimeIndex
     fits: list            # list of {model name: fitted model}
     window: int
+    drift_mode: str = "expanding"
 
     def index_for(self, days, strictly_before: bool = False) -> np.ndarray:
         """Grid position used by each day (vectorised).
@@ -321,8 +608,11 @@ def month_starts(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
 
 
 def calibration_grid(full_returns: pd.Series, days: pd.DatetimeIndex,
-                     window: int = C.ROLLING_DAYS) -> CalibrationGrid:
+                     window: int = C.ROLLING_DAYS, drift_mode: str = "expanding",
+                     merton_method: str = "mle", include_garch: bool = True) -> CalibrationGrid:
     """Monthly rolling calibration covering `days` (e.g. the test period's trading days)."""
     dates = month_starts(days)
-    fits = [calibrate_rolling_at(full_returns, d, window) for d in dates]
-    return CalibrationGrid(dates=dates, fits=fits, window=window)
+    fits = [calibrate_rolling_at(full_returns, d, window, drift_mode=drift_mode,
+                                 merton_method=merton_method, include_garch=include_garch)
+            for d in dates]
+    return CalibrationGrid(dates=dates, fits=fits, window=window, drift_mode=drift_mode)

@@ -99,6 +99,38 @@ def test_merton_zero_jumps_no_nan():
     rng = np.random.default_rng(42)
     # uniform returns in [-0.01, 0.01] have zero 3-sigma outliers (max |z| < 1.74)
     r = pd.Series(rng.uniform(-0.01, 0.01, 500), index=pd.bdate_range("2020-01-01", periods=500))
-    m = MertonModel.calibrate(r)
+    m = MertonModel.calibrate_filter(r)
     assert m.n_jumps == 0 and m.lam == 0.0 and m.mu_J == 0.0 and m.sigma_J == 0.0
     assert np.isfinite(m.nu_d) and np.isfinite(m.sigma_d) and m.sigma_d > 0
+
+
+def test_merton_mle_beats_gbm_on_merton_data():
+    rng = np.random.default_rng(123)
+    x = MER.increments(rng, 2500)
+    g = GBMModel.calibrate(x)
+    m = MertonModel.calibrate_mle(x)
+    f3 = MertonModel.calibrate_filter(x)
+    assert m.daily_logpdf(x).sum() > g.daily_logpdf(x).sum() + 5.0
+    assert m.daily_logpdf(x).sum() >= f3.daily_logpdf(x).sum() - 1e-6
+    assert abs(m.moments()["mean"] - float(x.mean())) < 1e-10
+
+
+def test_gjr_garch_causal_and_exit_dist_normalised():
+    from barrier.models import GJRGARCHModel
+    rng = np.random.default_rng(99)
+    true_g = GJRGARCHModel(mean_d=0.0004, omega=4e-6, alpha=0.03, gamma=0.10, beta=0.88,
+                           df=7.0, h_next=0.00015)
+    sim = true_g.increments(rng, 2000)
+    fit = GJRGARCHModel.calibrate(sim)
+    assert fit.persistence < 1.0 and fit.gamma > 0.0 and fit.df > 2.1
+    # Zero look-ahead in filter_path: perturbing future returns must not alter earlier logliks
+    r1 = sim[:50].copy()
+    r2 = r1.copy()
+    r2[25:] = -0.05
+    ll1, _, _, _ = fit.filter_path(r1)
+    ll2, _, _, _ = fit.filter_path(r2)
+    assert np.allclose(ll1[:25], ll2[:25], atol=1e-12)
+    # Exit distribution sums to 1 and has valid probabilities
+    xd = fit.simulate_exit_distribution(cap=C.CAP_DAYS, n_paths=10_000, rng=rng_for("test", "garch"))
+    assert xd.prob.sum() == pytest.approx(1.0, abs=1e-9)
+    assert 0.0 < xd.p_win < 1.0 and 0.0 < xd.p_ruin < 1.0

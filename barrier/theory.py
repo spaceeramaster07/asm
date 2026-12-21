@@ -241,10 +241,14 @@ def lattice_exit_distribution(p: float, A: int, B: int, dx: float, cap: int) -> 
                             pr[keep], cap)
 
 
-def exit_distribution(model, cap: int = C.CAP_DAYS, n: int = C.GRID_N) -> ExitDistribution:
-    """Capped exit distribution for any of the three models."""
+def exit_distribution(model, cap: int = C.CAP_DAYS, n: int = C.GRID_N,
+                      rng: np.random.Generator | None = None,
+                      garch_paths: int = 40_000) -> ExitDistribution:
+    """Capped exit distribution for any of the four models."""
     if model.name == "RandomWalk":
         return lattice_exit_distribution(model.p, model.A, model.B, model.dx, cap)
+    if model.name == "GJRGARCH":
+        return model.simulate_exit_distribution(cap=cap, n_paths=garch_paths, rng=rng)
     return grid_first_passage(model.daily_cdf, cap=cap, n=n)
 
 

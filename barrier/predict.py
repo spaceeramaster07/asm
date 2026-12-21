@@ -16,8 +16,9 @@ from . import config as C
 from . import data as D
 from . import theory as T
 from .models import calibration_grid
+from .rng import rng_for
 
-MODELS = ("RandomWalk", "GBM", "Merton")
+MODELS = ("RandomWalk", "GBM", "Merton", "GJRGARCH")
 
 
 @dataclass
@@ -59,26 +60,30 @@ def to_forecast(xd: T.ExitDistribution) -> Forecast:
                     u[keep], pr[keep] / pr[keep].sum(), compress(xd))
 
 
-def _solve(model):
-    return to_forecast(T.exit_distribution(model, cap=C.CAP_DAYS, n=C.GRID_N))
+def _solve(args):
+    model, ds_key, k = args
+    rng = rng_for(ds_key, "predict", model.name, k)
+    return to_forecast(T.exit_distribution(model, cap=C.CAP_DAYS, n=C.GRID_N, rng=rng))
 
 
-def _cache_path(ds):
-    return C.CACHE_DIR / f"forecast_v2_{ds.key}_w{C.ROLLING_DAYS}_n{C.GRID_N}_cap{C.CAP_DAYS}.pkl"
+def _cache_path(ds, drift_mode: str = "expanding"):
+    return C.CACHE_DIR / f"forecast_v3_{ds.key}_{drift_mode}_w{C.ROLLING_DAYS}_n{C.GRID_N}_cap{C.CAP_DAYS}.pkl"
 
 
-def load_grid_and_predictions(ds, workers: int = 8, refresh: bool = False):
+def load_grid_and_predictions(ds, workers: int = 8, refresh: bool = False,
+                              drift_mode: str = "expanding"):
     """(full, test, grid, preds) where preds[model][k] is the Forecast of monthly fit k."""
     full, _, test, _ = D.load(ds)
-    grid = calibration_grid(D.log_returns(full), test.index)
-    path = _cache_path(ds)
+    grid = calibration_grid(D.log_returns(full), test.index, drift_mode=drift_mode)
+    path = _cache_path(ds, drift_mode=drift_mode)
     if path.exists() and not refresh:
         preds = pickle.loads(path.read_bytes())
-        if all(len(preds[m]) == len(grid.fits) for m in MODELS):
+        if all(m in preds and len(preds[m]) == len(grid.fits) for m in MODELS):
             return full, test, grid, preds
     jobs = [(m, k) for m in MODELS for k in range(len(grid.fits))]
+    args = [(grid.fits[k][m], ds.key, k) for m, k in jobs]
     with ProcessPoolExecutor(max_workers=workers) as ex:
-        res = list(ex.map(_solve, [grid.fits[k][m] for m, k in jobs], chunksize=4))
+        res = list(ex.map(_solve, args, chunksize=4))
     preds = {m: [None] * len(grid.fits) for m in MODELS}
     for (m, k), fc in zip(jobs, res):
         preds[m][k] = fc
