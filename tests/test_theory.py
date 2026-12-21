@@ -92,3 +92,13 @@ def test_rng_streams_are_order_sensitive():
     a = rng_for("x", "12").random()
     b = rng_for("x", "21").random()
     assert a != b
+
+
+def test_merton_zero_jumps_no_nan():
+    import pandas as pd
+    rng = np.random.default_rng(42)
+    # uniform returns in [-0.01, 0.01] have zero 3-sigma outliers (max |z| < 1.74)
+    r = pd.Series(rng.uniform(-0.01, 0.01, 500), index=pd.bdate_range("2020-01-01", periods=500))
+    m = MertonModel.calibrate(r)
+    assert m.n_jumps == 0 and m.lam == 0.0 and m.mu_J == 0.0 and m.sigma_J == 0.0
+    assert np.isfinite(m.nu_d) and np.isfinite(m.sigma_d) and m.sigma_d > 0

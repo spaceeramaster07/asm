@@ -53,7 +53,9 @@ def real_chain_length(ds) -> int:
 def concat(results):
     f = lambda attr, ax: np.concatenate([getattr(r, attr) for r in results], axis=ax)
     return TN.CareerResult(results[0].names, f("W", 1), f("mdd", 1), f("bust", 1), f("days", 0),
-                           f("bh_W", 0), f("bh_mdd", 0), f("f_gbm_raw", 0), f("rounds", 0))
+                           f("bh_W", 0), f("bh_mdd", 0), f("f_gbm_raw", 0), f("rounds", 0),
+                           ex_sum=f("ex_sum", 1), ex_sq=f("ex_sq", 1),
+                           bh_ex_sum=f("bh_ex_sum", 0), bh_ex_sq=f("bh_ex_sq", 0), rf=results[0].rf)
 
 
 def misestimation(true_model, res: TN.CareerResult, rf: float) -> dict:
@@ -143,9 +145,9 @@ def run_real(ds) -> dict:
     return out
 
 
-def redraw() -> None:
+def redraw(datasets=None) -> None:
     """Redraw the Q5 plots from the saved JSON (no simulation)."""
-    for ds in C.DATASETS.values():
+    for ds in (datasets or C.selected_datasets()):
         out = json.loads((C.RESULTS_DIR / f"q5_{ds.key}.json").read_text())
         plot_leaderboard(ds, out)
         plot_worlds(ds, out)
@@ -155,19 +157,20 @@ def redraw() -> None:
 
 def main() -> None:
     import sys
+    datasets = C.selected_datasets()
     if "plots" in sys.argv[1:]:
-        redraw()
+        redraw(datasets)
         return
-    k_real = {k: real_chain_length(ds) for k, ds in C.DATASETS.items()}
-    for ds in C.DATASETS.values():
+    k_real = {ds.key: real_chain_length(ds) for ds in datasets}
+    for ds in datasets:
         load_table(ds)                      # build once, before the workers need it
-    jobs = [(k, w, k_real[k]) for k in C.DATASETS for w in WORLDS]
+    jobs = [(ds.key, w, k_real[ds.key]) for ds in datasets for w in WORLDS]
     t0 = time.time()
     with ProcessPoolExecutor(max_workers=len(jobs)) as ex:
         res = list(ex.map(run_world, jobs))
     print(f"simulated {len(jobs)} worlds in {time.time() - t0:.0f}s "
           f"({', '.join(f'{j[0]}/{j[1]} {r['seconds']:.0f}s' for j, r in zip(jobs, res))})")
-    for ds in C.DATASETS.values():
+    for ds in datasets:
         out = {"dataset": ds.key, "rf": ds.rf, "k_real": k_real[ds.key], "reference": TN.REFERENCE,
                "strategies": [s.name for s in TN.standard_strategies()] + ["Buy & Hold"],
                "worlds": {j[1]: r for j, r in zip(jobs, res) if j[0] == ds.key},

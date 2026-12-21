@@ -170,11 +170,12 @@ def plot_q1(ds, out) -> None:
 
 def main() -> None:
     import sys
+    datasets = C.selected_datasets()
     if "plots" in sys.argv[1:]:                      # redraw from saved JSON, no simulation
-        for ds in C.DATASETS.values():
+        for ds in datasets:
             plot_q1(ds, json.loads((C.RESULTS_DIR / f"q1_{ds.key}.json").read_text()))
         return
-    for ds in C.DATASETS.values():
+    for ds in datasets:
         res = q1(ds)
         path = C.RESULTS_DIR / f"q1_{ds.key}.json"
         path.write_text(json.dumps(res, indent=2, default=str))

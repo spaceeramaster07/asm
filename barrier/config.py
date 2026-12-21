@@ -95,3 +95,20 @@ KELLY_SPECTRUM = (0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00)
 VOL_TARGET_DAYS = 60           # short volatility window for vol-targeted Half Kelly
 DD_TRIGGER = 0.20              # drawdown control: halve the bet below a 20% drawdown
 F_GRID_MAX = 6.0               # Kelly search range (growth curves are evaluated on [0, F_GRID_MAX])
+
+
+def selected_datasets(argv: list[str] | None = None) -> list[Dataset]:
+    """Parse optional --dataset <nifty|spx|all> from CLI args; defaults to all datasets."""
+    import sys
+    args = sys.argv[1:] if argv is None else argv
+    key = "all"
+    for i, a in enumerate(args):
+        if a == "--dataset" and i + 1 < len(args):
+            key = args[i + 1].lower()
+        elif a.startswith("--dataset="):
+            key = a.split("=", 1)[1].lower()
+    if key == "all":
+        return list(DATASETS.values())
+    if key in DATASETS:
+        return [DATASETS[key]]
+    raise ValueError(f"unknown dataset {key!r}; choose from {list(DATASETS)} or 'all'")

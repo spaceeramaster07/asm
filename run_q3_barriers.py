@@ -39,20 +39,39 @@ def block_indices(n, block, reps, rng):
     return ((rng.integers(0, n, (reps, nb))[:, :, None] + np.arange(block)) % n).reshape(reps, -1)[:, :n]
 
 
-def baseline_probs(full, start_dates, window=C.ROLLING_DAYS) -> np.ndarray:
-    """Outcome frequencies among the past `window` start days whose trades had resolved by the start
-    date (Laplace-smoothed). Uses only information available at the start date's close."""
-    sc = S.scan(full, mode="close")
+def baseline_probs(full, start_dates, window=C.ROLLING_DAYS, cap=C.CAP_DAYS) -> np.ndarray:
+    """Aalen-Johansen competing-risks outcome probabilities on the trailing `window` start days.
+
+    Properly accounts for right-censored trades still open at the start date (s_i + tau_i > s)
+    instead of dropping them, which previously over-counted fast stop-outs. Uses only information
+    available at the start date's close, with mild Laplace smoothing toward uniform."""
+    sc = S.scan(full, cap=cap, mode="close")
     cls = class_index(sc.outcome.to_numpy())
-    resolved_at = np.arange(len(sc)) + sc.tau.to_numpy()
-    resolved_at = np.where(sc.complete.to_numpy(), resolved_at, np.iinfo(np.int64).max)
+    taus = sc.tau.to_numpy()
+    complete = sc.complete.to_numpy()
     pos = full.index.get_indexer(start_dates)
     out = np.empty((len(pos), 3))
     for i, s in enumerate(pos):
         lo = max(0, s - window)
-        ok = resolved_at[lo:s] <= s
-        counts = np.bincount(cls[lo:s][ok], minlength=3) + 1.0
-        out[i] = counts / counts.sum()
+        age = s - np.arange(lo, s)                    # trading days elapsed by date s (>= 1)
+        tau_w = taus[lo:s]
+        cls_w = cls[lo:s]
+        resolved = complete[lo:s] & (tau_w <= age)
+        u = np.minimum(np.where(resolved, tau_w, age), cap)
+        n_at_risk = np.bincount(u, minlength=cap + 1)[1:][::-1].cumsum()[::-1]
+        d_win = np.bincount(u[resolved & (cls_w == 0)], minlength=cap + 1)[1:]
+        d_ruin = np.bincount(u[resolved & (cls_w == 1)], minlength=cap + 1)[1:]
+        ok = n_at_risk > 0
+        haz_w = np.where(ok, d_win / np.where(ok, n_at_risk, 1), 0.0)
+        haz_r = np.where(ok, d_ruin / np.where(ok, n_at_risk, 1), 0.0)
+        haz_tot = np.minimum(haz_w + haz_r, 1.0)
+        surv_prev = np.concatenate([[1.0], np.cumprod(1.0 - haz_tot)[:-1]])
+        p_win = float((surv_prev * haz_w).sum())
+        p_ruin = float((surv_prev * haz_r).sum())
+        p_to = max(0.0, 1.0 - p_win - p_ruin)
+        # mild Laplace smoothing (equivalent to 3 pseudo-observations) to prevent log(0)
+        n_eff = max(float(len(age)), 1.0)
+        out[i] = (np.array([p_win, p_ruin, p_to]) * n_eff + 1.0) / (n_eff + 3.0)
     return out
 
 
@@ -285,7 +304,7 @@ def plot_stopfill(ds, out) -> None:
 
 
 def main() -> None:
-    for ds in C.DATASETS.values():
+    for ds in C.selected_datasets():
         out = run(ds)
         path = C.RESULTS_DIR / f"q3_{ds.key}.json"
         path.write_text(json.dumps(out, indent=2, default=str))

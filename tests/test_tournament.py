@@ -128,3 +128,49 @@ def test_martingale_doubles_after_ruin_and_resets_after_win():
     eq = W - N * C.TRADE_COST + N * (P - 1)
     assert res.W[0, 0, 1] == pytest.approx(eq - N * P * C.TRADE_COST, rel=1e-12)
     assert RUIN == 0 and WIN == 1
+
+
+def test_sharpe_subtracts_rf_and_cash_is_zero():
+    rng = np.random.default_rng(7)
+    r = rng.normal(0.0005, 0.012, (20, BURN + 3000))
+    strats = [
+        TN.Strategy("All Cash", "fixed", 0.0),
+        TN.Strategy("GBM Half Kelly", "fixed", 0.5),
+        TN.Strategy("Fixed 100%", "fixed", 1.0),
+    ]
+    res = TN.run_careers(r, strats, ConstTable(0.0), rf=0.06, K=10)
+    m = TN.metrics_at(res, 10, ref="GBM Half Kelly")
+    assert m["All Cash"]["sharpe_median"] == pytest.approx(0.0, abs=1e-9)
+    # 50% equity + 50% cash and 100% equity should have very similar excess Sharpe (not 2x inflated!)
+    assert abs(m["GBM Half Kelly"]["sharpe_median"] - m["Fixed 100%"]["sharpe_median"]) < 0.10
+
+
+def test_aalen_johansen_baseline_unbiased_and_no_lookahead():
+    import run_q3_barriers as Q3
+    from barrier import models as M, theory as T
+    g = M.GBMModel(nu=0.0004 * 252, sigma=0.011 * np.sqrt(252), n_obs=1260)
+    xd = T.exit_distribution(g, cap=C.CAP_DAYS)
+
+    # 1. Zero look-ahead: changing future prices after day s must not affect baseline_probs at s
+    rng = np.random.default_rng(11)
+    r1 = rng.normal(0.0004, 0.011, 2000)
+    r2 = r1.copy()
+    r2[1501:] = -0.03
+    idx = pd.bdate_range("2000-01-03", periods=2000)
+    df1 = pd.DataFrame({"Close": 100.0 * np.exp(np.cumsum(r1))}, index=idx)
+    df2 = pd.DataFrame({"Close": 100.0 * np.exp(np.cumsum(r2))}, index=idx)
+    p1 = Q3.baseline_probs(df1, idx[[1500]], window=1260, cap=C.CAP_DAYS)[0]
+    p2 = Q3.baseline_probs(df2, idx[[1500]], window=1260, cap=C.CAP_DAYS)[0]
+    assert np.allclose(p1, p2, atol=1e-12)
+
+    # 2. Unbiased across independent paths against exact theory (all 3 classes)
+    ajs = []
+    for seed in range(40):
+        r = np.random.default_rng(seed).normal(0.0004, 0.011, 1600)
+        df = pd.DataFrame({"Close": 100.0 * np.exp(np.cumsum(r))},
+                          index=pd.bdate_range("2000-01-03", periods=1600))
+        ajs.append(Q3.baseline_probs(df, df.index[[1500]], window=1260, cap=C.CAP_DAYS)[0])
+    mean_p = np.mean(ajs, axis=0)
+    assert abs(mean_p[0] - xd.p_win) < 0.04
+    assert abs(mean_p[1] - xd.p_ruin) < 0.04
+    assert abs(mean_p[2] - xd.p_timeout) < 0.015

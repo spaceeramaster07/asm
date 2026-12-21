@@ -159,6 +159,11 @@ class CareerResult:
     bh_mdd: np.ndarray     # (B, K+1)
     f_gbm_raw: np.ndarray  # (B, K) GBM Kelly fraction before multiplier and cap
     rounds: np.ndarray     # (B,) rounds completed
+    ex_sum: np.ndarray | None = None     # (S, B, K+1) cumulative daily excess return over r_f
+    ex_sq: np.ndarray | None = None      # (S, B, K+1) cumulative squared daily excess return
+    bh_ex_sum: np.ndarray | None = None  # (B, K+1) buy & hold cumulative daily excess return
+    bh_ex_sq: np.ndarray | None = None   # (B, K+1) buy & hold cumulative squared daily excess return
+    rf: float = 0.0
 
 
 def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: int,
@@ -187,13 +192,25 @@ def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: 
     hM = np.full((S, B, K + 1), np.nan)
     hB = np.zeros((S, B, K + 1), bool)
     hW[:, :, 0], hM[:, :, 0] = C.W0, 0.0
+    ex_sum = np.zeros((S, B))
+    ex_sq = np.zeros((S, B))
+    hEx = np.full((S, B, K + 1), np.nan)
+    hEx2 = np.full((S, B, K + 1), np.nan)
+    hEx[:, :, 0], hEx2[:, :, 0] = 0.0, 0.0
     days = np.zeros((B, K + 1))
     bhW = np.full((B, K + 1), np.nan)
     bhM = np.full((B, K + 1), np.nan)
-    bhW[:, 0], bhM[:, 0] = C.W0, 0.0
+    bhEx = np.full((B, K + 1), np.nan)
+    bhEx2 = np.full((B, K + 1), np.nan)
+    bhW[:, 0], bhM[:, 0], bhEx[:, 0], bhEx2[:, 0] = C.W0, 0.0, 0.0, 0.0
     f_gbm_raw = np.full((B, K), np.nan)
     rounds = np.zeros(B, np.int64)
-    # buy & hold drawdown along each path from its first entry
+    # buy & hold drawdown and cumulative daily excess returns along each path from its first entry
+    rf_d = rf / C.TRADING_DAYS
+    bh_daily_ex = np.expm1(r) - rf_d
+    bh_ex_cum = np.cumsum(bh_daily_ex, axis=1)
+    bh_ex2_cum = np.cumsum(bh_daily_ex ** 2, axis=1)
+    del bh_daily_ex
     after = np.arange(L)[None, :] >= e_first[:, None]
     run_max = np.maximum.accumulate(np.where(after, logp, -np.inf), axis=1)
     with np.errstate(invalid="ignore"):
@@ -230,13 +247,14 @@ def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: 
         f_gbm_raw[rows, k] = f_g
         need_emp = any(s.kind == "emp_kelly" for s in strategies)
         if need_emp:
-            # each row's own window of start days: starts in [e - burn, e), resolved by day e
+            # Uncensored past start days in [e - burn, e - cap]: every start day has had a full
+            # cap window to resolve by day e, avoiding right-censoring / length bias toward fast stops.
             width = -(-burn // emp_stride)
             j0 = np.searchsorted(starts, ee - burn)
             cols = np.minimum(j0[:, None] + np.arange(width)[None, :], len(starts) - 1)
             rr = rows[:, None]
             s_win = starts[cols]
-            sel = (s_win >= (ee - burn)[:, None]) & (s_win < ee[:, None]) & (ex_idx[rr, cols] <= ee[:, None])
+            sel = (s_win >= (ee - burn)[:, None]) & (s_win <= (ee - cap)[:, None]) & (ex_idx[rr, cols] <= ee[:, None])
             f_emp = empirical_kelly(ex_R[rr, cols], ex_T[rr, cols], sel, rf)
         f_m = table.f_merton(est["mu"], est["sigma"], est["lam"]) if any(
             s.kind == "merton_kelly" for s in strategies) else None
@@ -286,6 +304,16 @@ def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: 
                              w_close * (1 + rf * (tau - 1 - d) / C.TRADING_DAYS), w_close)
             w_end = np.where(broke | bust[i, rows], 0.0, np.maximum(w_end, 0.0))
             upto = t_ax[None, :] <= (d + 1)[:, None]
+            # daily mark-to-market excess returns over r_f for Sharpe calculation
+            E_end = Eq.copy()
+            E_end[ridx, d] = np.where(broke, 0.0, np.maximum(w_close, 0.0))
+            E_prev = np.concatenate([Wi[:, None], Eq[:, :-1]], axis=1)
+            has_pos = (N > 0)[:, None] & (~bust[i, rows])[:, None]
+            day_ok = upto & has_pos & (E_prev > 1e-12)
+            day_ret = np.where(day_ok, np.maximum(E_end, 0.0) / np.where(day_ok, E_prev, 1.0) - 1.0, 0.0)
+            day_ex = np.where(day_ok, day_ret - rf_d, 0.0)
+            ex_sum[i, rows] += day_ex.sum(1)
+            ex_sq[i, rows] += (day_ex ** 2).sum(1)
             path = np.where(upto, Eq, -np.inf)
             rp = np.maximum(np.maximum.accumulate(path, axis=1), peak[i, rows][:, None])
             dd = np.max(np.where(upto, 1 - np.maximum(Eq, 0) / rp, 0.0), axis=1)
@@ -306,15 +334,20 @@ def run_careers(r: np.ndarray, strategies: list[Strategy], table, rf: float, K: 
             hW[i, rows, k + 1] = W[i, rows]
             hM[i, rows, k + 1] = mdd[i, rows]
             hB[i, rows, k + 1] = bust[i, rows]
+            hEx[i, rows, k + 1] = ex_sum[i, rows]
+            hEx2[i, rows, k + 1] = ex_sq[i, rows]
 
         exit_day = ee + tau
         days[rows, k + 1] = days[rows, k] + tau + 1
         bhW[rows, k + 1] = C.W0 * (1 - C.TRADE_COST) ** 2 * np.exp(logp[rows, exit_day] - logp[rows, e_first[rows]])
         bhM[rows, k + 1] = bh_mdd_path[rows, exit_day]
+        bhEx[rows, k + 1] = bh_ex_cum[rows, exit_day] - bh_ex_cum[rows, e_first[rows]]
+        bhEx2[rows, k + 1] = bh_ex2_cum[rows, exit_day] - bh_ex2_cum[rows, e_first[rows]]
         rounds[rows] += 1
         e[rows] = exit_day + 1
         active[rows] &= e[rows] < L - 1
-    return CareerResult(names, hW, hM, hB, days, bhW, bhM, f_gbm_raw, rounds)
+    return CareerResult(names, hW, hM, hB, days, bhW, bhM, f_gbm_raw, rounds,
+                        ex_sum=hEx, ex_sq=hEx2, bh_ex_sum=bhEx, bh_ex_sq=bhEx2, rf=rf)
 
 
 # ------------------------------------------------------------------ metrics
@@ -328,19 +361,26 @@ def metrics_at(res: CareerResult, k: int, ref: str = REFERENCE) -> dict:
     def logg(Wk):
         return np.log(np.maximum(Wk, 1e-6 * C.W0) / C.W0) / yrs
 
+    def _daily_sharpe(es, es2, nd):
+        nd = np.maximum(nd, 2.0)
+        mean_d = es / nd
+        var_d = np.maximum((es2 - nd * mean_d ** 2) / (nd - 1.0), 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(var_d > 1e-14, mean_d / np.sqrt(var_d) * np.sqrt(C.TRADING_DAYS), 0.0)
+
+    n_days = res.days[reached, k]
+    n_bh_days = np.maximum(n_days - 1.0, 2.0)  # B&H spans e_first -> exit_day (1 day less than cash day)
     g_ref = logg(res.W[ref_i, reached, k])
-    series = [(n, res.W[i, reached, :k + 1], res.mdd[i, reached, k], res.bust[i, reached, k])
+    series = [(n, res.W[i, reached, :k + 1], res.mdd[i, reached, k], res.bust[i, reached, k],
+               _daily_sharpe(res.ex_sum[i, reached, k], res.ex_sq[i, reached, k], n_days))
               for i, n in enumerate(res.names)]
     series.append(("Buy & Hold", res.bh_W[reached, :k + 1], res.bh_mdd[reached, k],
-                   np.zeros(reached.sum(), bool)))
-    for name, Wh, md, bu in series:
+                   np.zeros(reached.sum(), bool),
+                   _daily_sharpe(res.bh_ex_sum[reached, k], res.bh_ex_sq[reached, k], n_bh_days)))
+    for name, Wh, md, bu, sharpe in series:
         Wk = Wh[:, -1]
         cagr = np.where(Wk > 0, (np.maximum(Wk, 1e-12) / C.W0) ** (1 / yrs) - 1, -1.0)
         lg = logg(Wk)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            lr = np.diff(np.log(np.maximum(Wh, 1e-6 * C.W0)), axis=1)
-            per_yr = k / yrs
-            sharpe = lr.mean(1) / lr.std(1, ddof=1) * np.sqrt(per_yr)
         d = lg - g_ref
         n = len(d)
         out[name] = {

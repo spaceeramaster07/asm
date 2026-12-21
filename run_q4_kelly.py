@@ -213,13 +213,14 @@ def plot_series(ds, out) -> None:
 
 def main() -> None:
     import sys
+    datasets = C.selected_datasets()
     if "plots" in sys.argv[1:]:                      # redraw from saved JSON, no recomputation
-        for ds in C.DATASETS.values():
+        for ds in datasets:
             out = json.loads((C.RESULTS_DIR / f"q4_{ds.key}.json").read_text())
             plot_growth(ds, out)
             plot_series(ds, out)
         return
-    for ds in C.DATASETS.values():
+    for ds in datasets:
         out = run(ds)
         path = C.RESULTS_DIR / f"q4_{ds.key}.json"
         path.write_text(json.dumps(out, indent=2, default=lambda o: None if o is None else str(o)))

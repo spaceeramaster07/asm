@@ -158,7 +158,7 @@ def plot_clustering(ds, sc) -> None:
 
 
 def main() -> None:
-    for ds in C.DATASETS.values():
+    for ds in C.selected_datasets():
         out = run(ds)
         path = C.RESULTS_DIR / f"q2_{ds.key}.json"
         path.write_text(json.dumps(out, indent=2, default=str))

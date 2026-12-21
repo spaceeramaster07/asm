@@ -96,7 +96,7 @@ def run_dataset(ds: C.Dataset) -> None:
 
 def main() -> None:
     self_checks()
-    for ds in C.DATASETS.values():
+    for ds in C.selected_datasets():
         run_dataset(ds)
 
 

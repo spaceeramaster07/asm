@@ -198,9 +198,13 @@ class MertonModel:
         n_j = int(jumps.sum())
         years = len(x) * C.DT
         lam = n_j / years
-        J = x[jumps] - m
-        mu_J = float(J.mean())
-        sigma_J = math.sqrt(max(J.var(ddof=1) - s ** 2, 1e-8)) if n_j > 1 else 0.0
+        if n_j == 0:
+            mu_J = 0.0
+            sigma_J = 0.0
+        else:
+            J = x[jumps] - m
+            mu_J = float(J.mean())
+            sigma_J = math.sqrt(max(J.var(ddof=1) - s ** 2, 1e-8)) if n_j > 1 else 0.0
 
         sm = sample_moments(x)
         lam_dt = lam * C.DT
